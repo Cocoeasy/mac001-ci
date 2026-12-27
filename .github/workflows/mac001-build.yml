@@ -125,12 +125,42 @@ jobs:
           ./unixnu tree -D ../device
           test -s "$UNIXNU_KERNELCACHE"
           echo '- PASS: IPSW and source tree' >> "$GITHUB_STEP_SUMMARY"
-      - name: Generate the Data seed and compile the bootstrap kernel
+      - name: Generate and check the Data seed
         run: |
           source ./env.sh
+          # The upstream command substitution captures progress on a cold IPSW cache.
+          python3 - <<'PY'
+          from pathlib import Path
+          script = Path('scripts/make-data-seed-mac001.sh')
+          src = script.read_text()
+          for old, new in [
+              ('import sys\nsys.path.insert',
+               'import sys\npath_out = sys.stdout\nsys.stdout = sys.stderr\nsys.path.insert'),
+              ("print(Ipsw(ctx).disk_image('OS'))", "print(Ipsw(ctx).disk_image('OS'), file=path_out)"),
+              ('echo "OS image: $DISK"',
+               '[[ -f "$DISK" && -s "$DISK" && "$DISK" == *.dmg ]] || { echo "invalid OS image path" >&2; exit 1; }\n'
+               'echo "OS image: $DISK"'),
+          ]:
+              if src.count(old) != 1:
+                  raise SystemExit('unexpected upstream Data seed script')
+              src = src.replace(old, new)
+          script.write_text(src)
+          PY
+          bash -n scripts/make-data-seed-mac001.sh
           bash scripts/make-data-seed-mac001.sh
+          test -s "$CORE/build/ram-data-14g.dbr"
+          echo '- PASS: Data seed' >> "$GITHUB_STEP_SUMMARY"
+      - name: Compile the bootstrap kernel
+        run: |
+          source ./env.sh
           cd "$CORE"
-          ./unixnu build kernel -D ../device --data-ramdisk "$CORE/build/ram-data-14g.dbr" > "$RUNNER_TEMP/kernel.log" 2>&1 || { tail -60 "$RUNNER_TEMP/kernel.log"; exit 1; }
+          ./unixnu build kernel -D ../device --data-ramdisk "$CORE/build/ram-data-14g.dbr" > "$RUNNER_TEMP/kernel.log" 2>&1 || {
+            tail -60 "$RUNNER_TEMP/kernel.log"
+            for log in out/liuqin/macos-27.3-26C5035r/liuqin_macos27/logs/*.log; do
+              grep -Em 5 'fatal error:|error:|command not found|No such file or directory' "$log" || true
+            done
+            exit 1
+          }
           kernel=out/liuqin/macos-27.3-26C5035r/liuqin_macos27/kernel/kernel.macho
           test -s "$kernel"
           file "$kernel" | tee -a "$GITHUB_STEP_SUMMARY"
