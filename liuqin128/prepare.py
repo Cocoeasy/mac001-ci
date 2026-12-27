@@ -72,7 +72,7 @@ static bool mac001HfsRange (const char *name, uint64_t start, uint64_t end)
     root = replace(root, 'if (!target) target = "userdata";',
                    'if (!target || strcmp (target, "hfs")) { *why = "only hfs is allowed"; return false; }')
     root = replace(root, 'entriesLba < 2 || entriesLba > 64 || !count || count > 128',
-                   'entriesLba != 2 || count != 128 || first != 6')
+                   'entriesLba != 2 || (count != 64 && count != 128) || first != 6')
     root = replace(root, '  bool found = false;', '  uint64_t androidLast = 0;\n  bool found = false;')
     root = replace(root, '    bool match = entry[56', '''    static const uint8_t androidName[] = {'u',0,'s',0,'e',0,'r',0,'d',0,'a',0,'t',0,'a',0,0,0};
     if (!memcmp (entry + 56, androidName, sizeof (androidName))) {

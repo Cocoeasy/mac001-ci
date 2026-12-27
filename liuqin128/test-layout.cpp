@@ -17,12 +17,12 @@ static void SHA256_Update(SHA256_CTX *, const void *, size_t) { abort(); }
 static void SHA256_Final(uint8_t *, SHA256_CTX *) { abort(); }
 static struct { const char *stage; uint64_t first,last; uint32_t magic0,magic1,manifest,windows; } gRootDiagnostic;
 static uint8_t header[4096], entries[16384];
-static unsigned reads;
+static unsigned reads, count;
 static uint64_t expected;
 static int hostRead4k(int lun, uint64_t lba, uint32_t n, void *out) {
   if (lun) abort();
   if (lba == 1 && n == 1) memcpy(out,header,4096);
-  else if (lba == 2 && n == 4) memcpy(out,entries,sizeof entries);
+  else if (lba == 2 && n == (count+31)/32 && n <= 4) memcpy(out,entries,4096*n);
   else {
     ++reads;
     if (lba != expected || n != 1) return 1;
@@ -44,12 +44,13 @@ static void check(const char *label, bool accept, uint64_t a, uint64_t b,
   memset(header,0,sizeof header); memset(entries,0,sizeof entries);
   memcpy(header,"EFI PART",8); put32(header+8,65536); put32(header+12,92);
   put64(header+24,1); put64(header+32,backup); put64(header+40,6); put64(header+48,backup-5);
-  put64(header+72,2); put32(header+80,128); put32(header+84,128);
-  if (androidEnd) entry(0,"userdata",2758144,androidEnd);
-  if (name) entry(1,name,a,b);
+  put64(header+72,2); put32(header+80,count); put32(header+84,128);
+  // Exercise the second block of entries, including the factory userdata slot.
+  if (androidEnd) entry(34,"userdata",2758144,androidEnd);
+  if (name) entry(35,name,a,b);
   if (duplicate) entry(2,"hfs",100,199);
-  put32(header+88,rootCrc32(entries,sizeof entries)); put32(header+16,rootCrc32(header,92,true));
-  if (corrupt) entries[1]^=1;
+  put32(header+88,rootCrc32(entries,count*128)); put32(header+16,rootCrc32(header,92,true));
+  if (corrupt) entries[count*128-1]^=1;
   if (badHeader) header[16]^=1;
   expected=a; reads=0; RootLayout layout{}; const char *why="";
   bool ok=findRootLayout(&layout,&why,target);
@@ -57,7 +58,8 @@ static void check(const char *label, bool accept, uint64_t a, uint64_t b,
     fprintf(stderr,"FAIL %s: selected=%d manifest reads=%u (%s)\n",label,ok,reads,why); exit(1);
   }
 }
-int main() {
+static void suite() {
+  check("aligned candidate",true,22102784,30491391,22102783);
   check("unmodified Android",false,0,0,30491642,30491647,nullptr);
   check("undersized",false,22000000,30388606,21999999);
   check("valid synthetic",true,22000000,30388607,21999999);
@@ -73,5 +75,11 @@ int main() {
   check("corrupt",false,22000000,30388607,21999999,30491647,"hfs",false,true);
   check("similar name",false,22000000,30388607,21999999,30491647,"hfs2");
   check("redirect",false,22000000,30388607,21999999,30491647,"hfs",false,false,"userdata");
-  puts("PASS liuqin 128 GB, two synthetic placements, rejected invalid GPTs before manifest access");
+}
+int main() {
+  count=64; suite();
+  count=128; suite();
+  count=63; check("unexpected count",false,22102784,30491391,22102783);
+  count=96; check("unexpected count",false,22102784,30491391,22102783);
+  puts("PASS liuqin 128 GB, 64/128 GPT entries, rejected invalid GPTs before manifest access");
 }
