@@ -6,6 +6,14 @@ on:
         description: Stop after the wireless and bootstrap kernel checks
         type: boolean
         default: false
+      package_128:
+        description: Build and encrypt the offline 8 GB / 128 GB image set
+        type: boolean
+        default: false
+      recipient:
+        description: Public age recipient (required only for package_128)
+        type: string
+        default: ''
 permissions: {}
 concurrency:
   group: mac001-source-build
@@ -13,7 +21,7 @@ concurrency:
 jobs:
   build:
     runs-on: macos-26-intel
-    timeout-minutes: 180
+    timeout-minutes: 330
     defaults:
       run:
         shell: bash
@@ -34,7 +42,7 @@ jobs:
           xcodebuild -version
           df -h .
           echo "### mac001 compile check · $UPSTREAM" >> "$GITHUB_STEP_SUMMARY"
-          echo 'No device access or image publication. Diagnostic shim has no macOS payload.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Host only. The early diagnostic shim has no macOS payload.' >> "$GITHUB_STEP_SUMMARY"
           if [[ '${{ inputs.kernel_only }}' == true ]]; then
             echo 'Kernel-only run. Desktop, reference root, NativeMetal and addon checks omitted.' >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -46,6 +54,28 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
+      - name: Apply and test the offline liuqin 8 GB / 128 GB profile
+        if: inputs.package_128
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -eu
+          [[ '${{ inputs.kernel_only }}' != true ]] || { echo 'Choose either kernel_only or package_128'; exit 1; }
+          [[ $RECIPIENT =~ ^age1[a-z0-9]{58}$ ]] || { echo 'Expected a public age recipient'; exit 1; }
+          tools="$RUNNER_TEMP/ci-tools"
+          git init -q "$tools"
+          git -C "$tools" fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git -C "$tools" checkout -q --detach "$GITHUB_SHA"
+          echo "PROFILE=$tools/liuqin128" >> "$GITHUB_ENV"
+          python3 "$tools/liuqin128/prepare.py"
+          clang++ -std=c++17 -Idevice/drivers/ShengUfs "$tools/liuqin128/test-layout.cpp" -o "$RUNNER_TEMP/test-128"
+          "$RUNNER_TEMP/test-128"
+          archive="$RUNNER_TEMP/age.tar.gz"
+          curl -fsSL --retry 3 --max-time 120 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz -o "$archive"
+          echo "1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" age/age
+          "$RUNNER_TEMP/age/age" -r "$RECIPIENT" </dev/null >/dev/null
+          echo '- PASS: 8/128 synthetic GPT tests. Requires a dedicated 32 GiB hfs. Wi-Fi and Bluetooth disabled.' >> "$GITHUB_STEP_SUMMARY"
       - name: Set up compiler and ELF linker
         run: |
           python3 --version
@@ -281,6 +311,11 @@ jobs:
           ./unixnu ipsw fetch -D ../device
           ./unixnu tree -D ../device
           test -s "$UNIXNU_KERNELCACHE"
+          if [[ '${{ inputs.package_128 }}' == true ]]; then
+            for src in RootLayout.h NativeUfs.cpp; do
+              cmp "$DEVICE/drivers/ShengUfs/$src" "out/liuqin/macos-27.3-26C5035r/liuqin_macos27/tree/drivers/ShengUfs/$src"
+            done
+          fi
           echo '- PASS: IPSW and source tree' >> "$GITHUB_STEP_SUMMARY"
       - name: Generate and check the Data seed
         id: seed
@@ -605,6 +640,64 @@ jobs:
           test -s migration/build/runtime/desktop-addon.bin
           test -s migration/build/runtime/owner-trust.bundle
           echo '- PASS: graphics and audio addon only, no wireless or boot test' >> "$GITHUB_STEP_SUMMARY"
+      - name: Build final kernel and verify both mac001 boot images
+        if: inputs.package_128 && !inputs.kernel_only
+        env:
+          USE_XNU_CACHE: ${{ steps.xnu_probe.outcome }}
+          CCACHE_DIR: ${{ runner.temp }}/ccache-xnu
+        run: |
+          bash "$PROFILE/package.sh"
+          echo '- PASS: final offline kernel and normal + Data reset boot images. Hardware untested.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Encrypt verified images for local delivery
+        if: inputs.package_128 && !inputs.kernel_only
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: python3 "$PROFILE/delivery.py" seal "$RUNNER_TEMP/age/age" "$RUNNER_TEMP/sealed" "$RECIPIENT"
+      - name: Upload encrypted boots and manifest
+        if: inputs.package_128 && !inputs.kernel_only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac001-boot
+          path: ${{ runner.temp }}/sealed/boot/*.age
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload encrypted root part 1
+        if: inputs.package_128 && !inputs.kernel_only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mac001-root-1
+          path: ${{ runner.temp }}/sealed/root-1.age
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload encrypted root part 2
+        if: inputs.package_128 && !inputs.kernel_only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mac001-root-2
+          path: ${{ runner.temp }}/sealed/root-2.age
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload encrypted root part 3
+        if: inputs.package_128 && !inputs.kernel_only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mac001-root-3
+          path: ${{ runner.temp }}/sealed/root-3.age
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload encrypted root part 4
+        if: inputs.package_128 && !inputs.kernel_only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mac001-root-4
+          path: ${{ runner.temp }}/sealed/root-4.age
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
       - name: Report available space
         if: always()
         run: df -h .
