@@ -1,6 +1,11 @@
 name: mac001 source build
 on:
   workflow_dispatch:
+    inputs:
+      kernel_only:
+        description: Stop after the wireless and bootstrap kernel checks
+        type: boolean
+        default: false
 permissions: {}
 concurrency:
   group: mac001-source-build
@@ -30,6 +35,9 @@ jobs:
           df -h .
           echo "### mac001 compile check · $UPSTREAM" >> "$GITHUB_STEP_SUMMARY"
           echo 'No device access or image publication. Diagnostic shim has no macOS payload.' >> "$GITHUB_STEP_SUMMARY"
+          if [[ '${{ inputs.kernel_only }}' == true ]]; then
+            echo 'Kernel-only run. Desktop, reference root, NativeMetal and addon checks omitted.' >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Test GPT partition selection on a synthetic disk
         run: |
           clang++ -std=c++17 -Idevice/drivers/ShengUfs scripts/test-rootlayout-mac001.cpp -o "$RUNNER_TEMP/test-root"
@@ -212,7 +220,8 @@ jobs:
         run: |
           source ./env.sh
           wifi="$PWD/migration/build/Ath12kWifi19"
-          rev=28de7b91d7a880682b777e0e3564245a99dbc3f5
+          # The core pin predates the board's PHY fields. Use migration/components.toml.
+          rev=aa9a1b024ffb5ca782fda6a4f43c23e32f5383af
           mkdir -p "$(dirname "$wifi")"
           test ! -e "$wifi"
           git init -q "$wifi"
@@ -245,6 +254,49 @@ jobs:
           bash "$wifi/tools/fetch-sources.sh"
           test -s "$wifi/out/source-identity.json"
           test -s "$wifi/deps/linux/drivers/net/wireless/ath/ath11k/pci.c"
+          # Require the reviewed board sources before changing the runner's copy.
+          test "$(git hash-object device/drivers/LiuqinWireless/nw_wifi_ath11k.c)" = 8133a2cadd78139df6ee8ba83a605d96fe3dbbbf
+          test "$(git hash-object device/package/WifiNet.cpp)" = 4c6dd0b412efaaf1c95c4df8fe47d8534079c293
+          python3 - "$wifi" <<'PY'
+          from pathlib import Path
+          import sys
+          wifi = Path(sys.argv[1])
+          # The board replaces nw_wifi.c. Adapt its link tuple and use the
+          # station stack's locked channel snapshot for the country fallback.
+          adapter = Path('device/drivers/LiuqinWireless/nw_wifi_ath11k.c')
+          src = adapter.read_text()
+          old = 'nw_mainline_link_info_update(st.bssid, rate, mcs, nss, bw, phy);'
+          new = 'nw_mainline_link_info_update(st.bssid, rate, phy, mcs, nss, bw);'
+          if src.count(old) != 1 or 'nw_wifi_country_get(' in src:
+              raise SystemExit('unexpected ath11k adapter version')
+          adapter.write_text(src.replace(old, new) + '''
+          void nw_wifi_country_get(char cc[3]) {
+            if (!cc) return;
+            nw_wifi_channels_get(NULL, 0, cc);
+            if (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z')
+              cc[0] = cc[1] = 'X';
+          }
+          ''')
+          # The migration ABI lacks the optional association-preserving sleep
+          # hooks. Report unsupported requests and retain radio-off and M3 paths.
+          net = Path('device/package/WifiNet.cpp')
+          src = net.read_text()
+          if 'nw_wifi_set_power_save(' in (wifi / 'include/nw_abi.h').read_text():
+              raise SystemExit('review Wi-Fi power-save support for the new ABI')
+          start = src.index('      // Android-style sleep:')
+          end = src.index('      return;\n    }\n    if (!level || gSleepRadioOff)', start)
+          src = src[:start] + '''      log(6, "wifi-net: sleep power save unsupported by this station stack");
+                sheng_wifi_sleep_ps_stats[3] = sheng_wifi_sleep_ps_stats[3] + 1;
+          ''' + src[end:]
+          start = src.index('  if (gSleepPs) {')
+          end = src.index('  if (!gSleepRadioOff) return;', start)
+          src = (src[:start] + src[end:]).replace('static bool gSleepPs;', '')
+          if 'gSleepPs' in src or 'nw_wifi_power_save_' in src or 'nw_wifi_set_power_save(' in src:
+              raise SystemExit('unexpected Wi-Fi power-save caller')
+          net.write_text(src)
+          PY
+          echo '::notice::Wi-Fi sleep power save is unavailable with this pinned station stack.'
+          echo "- Wi-Fi revision $rev. Sleep power save while associated is unsupported." >> "$GITHUB_STEP_SUMMARY"
           LIUQIN_ATH_WIFI_DIR="$wifi" python3 device/drivers/LiuqinWireless/build-liuqin-wireless.py --mac001
           test -s "$wifi/include/nw_abi.h"
           radio="$PWD/migration/build/mac001-wcn"
@@ -272,7 +324,7 @@ jobs:
           echo '- PASS: bootstrap kernel' >> "$GITHUB_STEP_SUMMARY"
       - name: Generate and check the default desktop runtime
         id: desktop
-        if: ${{ !cancelled() && steps.seed.outcome == 'success' }}
+        if: ${{ !cancelled() && !inputs.kernel_only && steps.seed.outcome == 'success' }}
         run: |
           source ./env.sh
           cd "$CORE"
@@ -298,13 +350,32 @@ jobs:
           compile(updated, str(path), 'exec')
           path.write_text(updated)
           PY
-          ./unixnu build runtime -D ../device --data-ramdisk "$CORE/build/ram-data-14g.dbr"
           runtime=out/liuqin/macos-27.3-26C5035r/liuqin_macos27/runtime
+          # The builder redirects output. Report size changes without printing log contents.
+          python3 - "$runtime" "$CORE/build/ram-data-14g.dbr" <<'PY'
+          from pathlib import Path
+          import subprocess, sys, time
+          started = time.monotonic()
+          work = Path(sys.argv[1]).parent
+          command = ['./unixnu', 'build', 'runtime', '-D', '../device', '--data-ramdisk', sys.argv[2]]
+          with subprocess.Popen(command) as child:
+              while True:
+                  try:
+                      sys.exit(child.wait(timeout=120))
+                  except subprocess.TimeoutExpired:
+                      print(f'Desktop runtime still running after {time.monotonic() - started:.0f}s', flush=True)
+                      for log in [work / 'logs/runtime.log', *(work / 'tree/build').glob('*/.ninja_log')]:
+                          try:
+                              size = log.stat().st_size
+                          except FileNotFoundError:
+                              continue
+                          print(f'{log.relative_to(work)}: {size} bytes', flush=True)
+          PY
           test -s "$runtime/request.json"
           test -s "$runtime/desktop-addon.bin"
           echo '- PASS: default desktop runtime' >> "$GITHUB_STEP_SUMMARY"
       - name: Build and verify the upstream reference root image on the runner
-        if: ${{ !cancelled() && steps.tree.outcome == 'success' }}
+        if: ${{ !cancelled() && !inputs.kernel_only && steps.tree.outcome == 'success' }}
         run: |
           source ./env.sh
           # Only local files on this runner. This layout is not approved for a physical device.
@@ -342,7 +413,7 @@ jobs:
           echo '- PASS: reference SHNGROOT and sparse round trip (host only)' >> "$GITHUB_STEP_SUMMARY"
       - name: Compile and check the NativeMetal plugin
         id: metal
-        if: ${{ !cancelled() && steps.seed.outcome == 'success' }}
+        if: ${{ !cancelled() && !inputs.kernel_only && steps.seed.outcome == 'success' }}
         run: |
           source ./env.sh
           tree="$CORE/out/liuqin/macos-27.3-26C5035r/liuqin_macos27/tree"
