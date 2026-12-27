@@ -29,7 +29,9 @@ check_config() {
     for sym in USB_DWC3 USB_CONFIGFS USB_CONFIGFS_ACM USB_F_ACM USB_U_SERIAL USB_ROLE_SWITCH DEVTMPFS BLK_DEV_INITRD RD_GZIP BLK_DEV_SD SCSI_UFS_QCOM PHY_QCOM_QMP_UFS POWER_RESET_QCOM_PON CONFIGFS_FS SYSFS PROC_FS TTY; do
         grep -x "CONFIG_${sym}=y" out/.config || { echo "Missing $sym"; return 1; }
     done
-    if grep -Eq '^CONFIG_(BLK_DEV_MD=y|INITRAMFS_SOURCE=".+|EXTRA_FIRMWARE=".+)' out/.config; then return 1; fi
+    if grep -x 'CONFIG_BLK_DEV_MD=y' out/.config; then return 1; fi
+    grep -Fx 'CONFIG_INITRAMFS_SOURCE=""' out/.config
+    grep -Fx 'CONFIG_EXTRA_FIRMWARE=""' out/.config
 }
 check_config
 "${kmake[@]}" -s -j"$(nproc)" Image qcom/sm8475-xiaomi-liuqin.dtb
