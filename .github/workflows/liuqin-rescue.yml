@@ -1,0 +1,26 @@
+name: liuqin RAM rescue kernel
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: liuqin-rescue-kernel
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential bc bison flex libssl-dev libelf-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross binutils-aarch64-linux-gnu python3 kmod rsync device-tree-compiler
+      - name: Cross-compile kernel only
+        run: bash rescue/kernel.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: liuqin-rescue-kernel
+          path: result/
+          if-no-files-found: error
+          retention-days: 14
