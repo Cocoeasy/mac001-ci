@@ -71,23 +71,53 @@ jobs:
           print('Verified AArch64 ELF, shim bytes:', len(raw), 'diagnostic boot v2 bytes:', len(img))
           PY
           echo '- PASS: ARM64 shim, DTB and diagnostic boot v2 header' >> "$GITHUB_STEP_SUMMARY"
-      - name: Install build dependencies
-        run: |
-          brew install bison dtc mtools glslang spirv-tools blacktop/tap/ipsw
-          command -v 7z || brew install p7zip
-          command -v ninja || brew install ninja
-          command -v cmake || brew install cmake
-          source ./env.sh
-          bash scripts/check-deps-mac001.sh
-          echo '- PASS: host dependency check' >> "$GITHUB_STEP_SUMMARY"
       - name: Select liuqin configuration and fetch pinned source feeds
+        timeout-minutes: 15
         run: |
           source ./env.sh
           cd "$CORE"
           ./unixnu defconfig liuqin_macos27_defconfig -D ../device
           ./unixnu fetch -D ../device
           echo '- PASS: configuration and source feeds' >> "$GITHUB_STEP_SUMMARY"
+      - name: Install verified Intel IPSW tool and inspect Apple manifest
+        timeout-minutes: 6
+        run: |
+          archive="$RUNNER_TEMP/ipsw.tar.gz"
+          curl -fsSL --retry 2 --max-time 90 https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz -o "$archive"
+          echo "2d5f28e30846598c8ef9b1a222e3403b98da8b3154f274d4f39a0a18fbec3dae  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/mac001-bin" ipsw
+          source ./env.sh
+          ipsw version
+          cd "$CORE"
+          ./unixnu ipsw info -D ../device
+      - name: Install Intel binaries for shader tools, Bison and DTC
+        timeout-minutes: 8
+        run: |
+          mm="$RUNNER_TEMP/micromamba"
+          curl -fsSL --retry 2 --max-time 90 https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64 -o "$mm"
+          echo "0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324  $mm" | shasum -a 256 -c -
+          chmod +x "$mm"
+          tools="$RUNNER_TEMP/host-tools"
+          "$mm" create -y -r "$RUNNER_TEMP/mamba" -p "$tools" --override-channels -c conda-forge 'bison>=3.7' dtc glslang spirv-tools
+          if [[ ! -x $tools/bin/glslangValidator && -x $tools/bin/glslang ]]; then
+            ln -s "$tools/bin/glslang" "$RUNNER_TEMP/mac001-bin/glslangValidator"
+          fi
+          echo "LIUQIN_EXTRA_BIN=$LIUQIN_EXTRA_BIN:$tools/bin" >> "$GITHUB_ENV"
+      - name: Install FAT tools and check host dependencies
+        timeout-minutes: 8
+        run: |
+          command -v mtools || brew install mtools
+          command -v 7z || brew install p7zip
+          command -v ninja || brew install ninja
+          command -v cmake || brew install cmake
+          source ./env.sh
+          bash scripts/check-deps-mac001.sh
+          glslangValidator --version
+          spirv-val --version
+          dtc --version
+          echo '- PASS: host dependency check' >> "$GITHUB_STEP_SUMMARY"
       - name: Fetch required IPSW components and prepare build tree
+        timeout-minutes: 20
         run: |
           source ./env.sh
           cd "$CORE"
@@ -101,8 +131,20 @@ jobs:
           bash scripts/make-data-seed-mac001.sh
           cd "$CORE"
           ./unixnu build kernel -D ../device --data-ramdisk "$CORE/build/ram-data-14g.dbr" > "$RUNNER_TEMP/kernel.log" 2>&1 || { tail -60 "$RUNNER_TEMP/kernel.log"; exit 1; }
-          test -s out/liuqin/macos-27.3-26C5035r/liuqin_macos27/runtime/request.json
-          echo '- PASS: first-pass kernel and runtime request' >> "$GITHUB_STEP_SUMMARY"
+          kernel=out/liuqin/macos-27.3-26C5035r/liuqin_macos27/kernel/kernel.macho
+          test -s "$kernel"
+          file "$kernel" | tee -a "$GITHUB_STEP_SUMMARY"
+          file "$kernel" | grep -q 'Mach-O.*arm64'
+          echo '- PASS: bootstrap kernel' >> "$GITHUB_STEP_SUMMARY"
+      - name: Generate and check the default desktop runtime
+        run: |
+          source ./env.sh
+          cd "$CORE"
+          ./unixnu build runtime -D ../device --data-ramdisk "$CORE/build/ram-data-14g.dbr"
+          runtime=out/liuqin/macos-27.3-26C5035r/liuqin_macos27/runtime
+          test -s "$runtime/request.json"
+          test -s "$runtime/desktop-addon.bin"
+          echo '- PASS: default desktop runtime' >> "$GITHUB_STEP_SUMMARY"
       - name: Report available space
         if: always()
         run: df -h .
