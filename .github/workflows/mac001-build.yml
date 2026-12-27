@@ -207,6 +207,30 @@ jobs:
           print('Verified APFS seed size and configured volume UUID, packed bytes:', info['encoded_bytes'])
           PY
           echo '- PASS: 14 GiB Data seed and volume UUID, no preconfigured user' >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare Ath12k Wi-Fi source and build inputs
+        timeout-minutes: 35
+        run: |
+          source ./env.sh
+          wifi="$PWD/migration/build/Ath12kWifi19"
+          rev=28de7b91d7a880682b777e0e3564245a99dbc3f5
+          mkdir -p "$(dirname "$wifi")"
+          test ! -e "$wifi"
+          git init -q "$wifi"
+          git -C "$wifi" remote add origin https://github.com/UniXNU/Ath12kWifi.git
+          git -C "$wifi" fetch -q --depth=1 origin "$rev"
+          git -C "$wifi" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$wifi" rev-parse HEAD)" = "$rev"
+          test -s "$wifi/include/nw_abi.h"
+          test -s "$wifi/include/nw_control_endpoint.h"
+          bash "$wifi/tools/fetch-sources.sh"
+          LIUQIN_ATH_WIFI_DIR="$wifi" python3 device/drivers/LiuqinWireless/build-liuqin-wireless.py --mac001
+          test -s "$wifi/include/nw_abi.h"
+          radio="$PWD/migration/build/mac001-wcn"
+          test -s "$radio/libWcn6855.a"
+          object_count="$(find "$radio/wifi-objs" -maxdepth 1 -type f -name '*.o' -print | wc -l | tr -d ' ')"
+          test "$object_count" -gt 100
+          echo "Ath12k revision: $rev, Wi-Fi objects: $object_count"
+          echo '- PASS: Ath12k Wi-Fi source, ABI headers and WCN6855 objects' >> "$GITHUB_STEP_SUMMARY"
       - name: Compile the bootstrap kernel
         run: |
           source ./env.sh
