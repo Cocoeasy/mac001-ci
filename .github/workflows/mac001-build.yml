@@ -1,0 +1,108 @@
+name: mac001 source build
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: mac001-source-build
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UPSTREAM: c58399b7296577c1927d0ce23e5c88d6f9249955
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      UNIXNU_IPSW_JOBS: '6'
+    steps:
+      - name: Fetch pinned public sources
+        run: |
+          git init -q .
+          git fetch --depth=1 https://github.com/QPRS-6/liuqin-MacOS.git "$UPSTREAM"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$UPSTREAM"
+          test -f core/device/board.toml
+          xcodebuild -version
+          df -h .
+          echo "### mac001 compile check · $UPSTREAM" >> "$GITHUB_STEP_SUMMARY"
+          echo 'No device access or image publication. Diagnostic shim has no macOS payload.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Test GPT partition selection on a synthetic disk
+        run: |
+          clang++ -std=c++17 -Idevice/drivers/ShengUfs scripts/test-rootlayout-mac001.cpp -o "$RUNNER_TEMP/test-root"
+          "$RUNNER_TEMP/test-root"
+          echo '- PASS: RootLayout host test' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Set up compiler and ELF linker
+        run: |
+          python3 --version
+          rustup component add llvm-tools-preview rust-src
+          llvmbin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')/bin"
+          test -x "$llvmbin/llvm-objcopy"
+          bindir="$RUNNER_TEMP/mac001-bin"
+          mkdir -p "$bindir"
+          ln -s "$llvmbin/rust-lld" "$bindir/ld.lld"
+          "$bindir/ld.lld" --version
+          echo "LLD=$bindir/ld.lld" >> "$GITHUB_ENV"
+          echo "LIUQIN_EXTRA_BIN=$bindir:$pythonLocation/bin" >> "$GITHUB_ENV"
+      - name: Compile ARM64 shim and validate diagnostic boot v2 container
+        run: |
+          source ./env.sh
+          mkdir -p "$RUNNER_TEMP/empty"
+          (cd "$RUNNER_TEMP/empty" && printf '.\n' | cpio -o -H newc | gzip -n > "$RUNNER_TEMP/diagnostic.cpio.gz")
+          export DTB="$DEVICE/../firmware/liuqin-abl.dtb" SHIM_QUIET=1
+          bash shim/build.sh "$RUNNER_TEMP/diagnostic.cpio.gz"
+          python3 - <<'PY'
+          from pathlib import Path
+          from struct import unpack_from
+          out = Path('shim/out')
+          elf = (out/'shim.elf').read_bytes()
+          raw = (out/'Image').read_bytes()
+          img = (out/'shim-boot.img').read_bytes()
+          assert elf[:6] == b'\x7fELF\x02\x01' and unpack_from('<H', elf, 18)[0] == 183
+          assert img[:8] == b'ANDROID!' and unpack_from('<II', img, 36) == (4096, 2)
+          assert len(raw) == unpack_from('<I', img, 8)[0] > 0 and img[4096:4096+len(raw)] == raw
+          assert unpack_from('<I', img, 1648)[0] == Path('firmware/liuqin-abl.dtb').stat().st_size > 0
+          print('Verified AArch64 ELF, shim bytes:', len(raw), 'diagnostic boot v2 bytes:', len(img))
+          PY
+          echo '- PASS: ARM64 shim, DTB and diagnostic boot v2 header' >> "$GITHUB_STEP_SUMMARY"
+      - name: Install build dependencies
+        run: |
+          brew install bison dtc mtools glslang spirv-tools blacktop/tap/ipsw
+          command -v 7z || brew install p7zip
+          command -v ninja || brew install ninja
+          command -v cmake || brew install cmake
+          source ./env.sh
+          bash scripts/check-deps-mac001.sh
+          echo '- PASS: host dependency check' >> "$GITHUB_STEP_SUMMARY"
+      - name: Select liuqin configuration and fetch pinned source feeds
+        run: |
+          source ./env.sh
+          cd "$CORE"
+          ./unixnu defconfig liuqin_macos27_defconfig -D ../device
+          ./unixnu fetch -D ../device
+          echo '- PASS: configuration and source feeds' >> "$GITHUB_STEP_SUMMARY"
+      - name: Fetch required IPSW components and prepare build tree
+        run: |
+          source ./env.sh
+          cd "$CORE"
+          ./unixnu ipsw fetch -D ../device
+          ./unixnu tree -D ../device
+          test -s "$UNIXNU_KERNELCACHE"
+          echo '- PASS: IPSW and source tree' >> "$GITHUB_STEP_SUMMARY"
+      - name: Generate the Data seed and compile the bootstrap kernel
+        run: |
+          source ./env.sh
+          bash scripts/make-data-seed-mac001.sh
+          cd "$CORE"
+          ./unixnu build kernel -D ../device --data-ramdisk "$CORE/build/ram-data-14g.dbr" > "$RUNNER_TEMP/kernel.log" 2>&1 || { tail -60 "$RUNNER_TEMP/kernel.log"; exit 1; }
+          test -s out/liuqin/macos-27.3-26C5035r/liuqin_macos27/runtime/request.json
+          echo '- PASS: first-pass kernel and runtime request' >> "$GITHUB_STEP_SUMMARY"
+      - name: Report available space
+        if: always()
+        run: df -h .
