@@ -222,6 +222,21 @@ jobs:
           test "$(git -C "$wifi" rev-parse HEAD)" = "$rev"
           test -s "$wifi/include/nw_abi.h"
           test -s "$wifi/include/nw_control_endpoint.h"
+          # The pinned helper already strips leading slashes for its diff check, but
+          # passes the raw paths to Git sparse-checkout. Normalize that one command
+          # for Git versions that reject a leading slash as a pattern.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('migration/build/Ath12kWifi19/tools/fetch-sources.py')
+          source = path.read_text()
+          old = '["git", "-C", str(directory), "sparse-checkout", "add", *source["paths"]]'
+          new = '["git", "-C", str(directory), "sparse-checkout", "add", *paths]'
+          if source.count(old) != 1:
+              raise SystemExit('unexpected Ath12k sparse-checkout command')
+          updated = source.replace(old, new)
+          compile(updated, str(path), 'exec')
+          path.write_text(updated)
+          PY
           bash "$wifi/tools/fetch-sources.sh"
           LIUQIN_ATH_WIFI_DIR="$wifi" python3 device/drivers/LiuqinWireless/build-liuqin-wireless.py --mac001
           test -s "$wifi/include/nw_abi.h"
