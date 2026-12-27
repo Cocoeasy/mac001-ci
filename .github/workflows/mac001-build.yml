@@ -47,9 +47,24 @@ jobs:
           test -x "$llvmbin/llvm-objcopy"
           bindir="$RUNNER_TEMP/mac001-bin"
           mkdir -p "$bindir"
-          # Use rustup proxies even if the host exposes a direct toolchain binary.
+          # macOS may resolve a symlink to rustup before it dispatches by argv[0].
+          # Keep the upstream +toolchain arguments and select the compiler explicitly.
+          export MAC001_RUSTUP="$(command -v rustup)"
+          echo "MAC001_RUSTUP=$MAC001_RUSTUP" >> "$GITHUB_ENV"
+          echo "RUST_LLVM=$llvmbin" >> "$GITHUB_ENV"
           for proxy in cargo rustc rustdoc; do
-            ln -s "$(command -v rustup)" "$bindir/$proxy"
+            cat > "$bindir/$proxy" <<'SH'
+          #!/bin/bash
+          set -eu
+          toolchain=1.98.0
+          if [[ ${1:-} == +* ]]; then
+            toolchain=${1#+}
+            shift
+          fi
+          exec "$MAC001_RUSTUP" run "$toolchain" "${0##*/}" "$@"
+          SH
+            chmod +x "$bindir/$proxy"
+            "$bindir/$proxy" +1.98.0 --version | grep -F "$proxy 1.98.0 "
           done
           ln -s "$llvmbin/rust-lld" "$bindir/ld.lld"
           "$bindir/ld.lld" --version
@@ -119,6 +134,8 @@ jobs:
           bash scripts/check-deps-mac001.sh
           cargo +1.98.0 --version | grep '^cargo 1\.98\.0 '
           rustc +1.98.0 --version | grep '^rustc 1\.98\.0 '
+          printf 'fn main() {}\n' > "$RUNNER_TEMP/probe.rs"
+          rustc +1.98.0 --emit=metadata "$RUNNER_TEMP/probe.rs" -o "$RUNNER_TEMP/probe.rmeta"
           test -s "$(rustc +1.98.0 --print sysroot)/lib/rustlib/src/rust/library/core/src/lib.rs"
           "$RUST_LLVM/llvm-objcopy" --version
           llvm-as --version
