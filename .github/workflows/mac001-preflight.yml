@@ -1,0 +1,66 @@
+name: mac001 macOS preflight
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  inspect:
+    runs-on: macos-26-intel
+    timeout-minutes: 5
+    steps:
+      - name: Inspect the build host without checking out any source
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          report() { printf '%s\n' "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          report '## mac001 编译环境检测'
+          report "- macOS $(sw_vers -productVersion) / $(uname -m)"
+          report "- CPU $(sysctl -n hw.ncpu) 核，内存 $(($(sysctl -n hw.memsize) / 1073741824)) GiB"
+          if sudo -n true; then
+            report '- 支持免密码 sudo'
+          else
+            report '- sudo 不可用，无法按原流程生成 Data 模板'
+          fi
+          report '### 可用磁盘空间'
+          for location in GITHUB_WORKSPACE RUNNER_TEMP; do
+            free_kib=$(df -Pk "${!location}" | awk 'NR == 2 {print $4}')
+            [[ $free_kib =~ ^[0-9]+$ ]] || exit 1
+            free_gib=$(awk -v k="$free_kib" 'BEGIN {printf "%.2f", k / 1048576}')
+            report "- $location 可用 $free_gib GiB"
+            if (( free_kib * 100 < 1627 * 1048576 )); then
+              report '- 警告：可用空间小于约 16.27 GiB 的原始根镜像。'
+            fi
+          done
+          report '两处目录可能共享同一卷，容量不可相加。完整构建还需要 IPSW、解压文件及中间产物的空间。'
+          report '### Xcode 和 SDK'
+          if [[ -d /Applications/Xcode_26.6.app/Contents/Developer ]]; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          else
+            report '- 未找到 Xcode 26.6 标准路径，以下为默认工具链。'
+          fi
+          xcode=$(xcodebuild -version 2>/dev/null || echo unavailable)
+          report "- ${xcode//$'\n'/ }"
+          for sdk in macosx iphoneos; do
+            version=$(xcrun --sdk "$sdk" --show-sdk-version 2>/dev/null || echo unavailable)
+            report "- $sdk SDK $version"
+          done
+          report '### 预装依赖'
+          missing=()
+          for tool in brew python3 git make cmake ninja dtc mtools 7z glslangValidator ipsw spirv-val unifdef bison clang clang++ xcrun xcodebuild llvm-objcopy ld.lld rustc cargo; do
+            if ! command -v "$tool" >/dev/null; then missing+=("$tool"); fi
+          done
+          if (( ${#missing[@]} )); then
+            report "- PATH 中未找到 ${missing[*]}"
+          else
+            report '- 已找到所列命令。'
+          fi
+          for tool in bison python3 rustc; do
+            if command -v "$tool" >/dev/null; then
+              version=$("$tool" --version 2>&1 | sed -n '1p' || echo unavailable)
+              report "- $version"
+            fi
+          done
+          report '项目基线为 Intel、Xcode 26.6、iPhoneOS SDK 26.5、Python 3.12，要求 Bison 至少 3.7。工作流成功仅表示完成检测。'
