@@ -222,22 +222,29 @@ jobs:
           test "$(git -C "$wifi" rev-parse HEAD)" = "$rev"
           test -s "$wifi/include/nw_abi.h"
           test -s "$wifi/include/nw_control_endpoint.h"
-          # The pinned helper already strips leading slashes for its diff check, but
-          # passes the raw paths to Git sparse-checkout. Normalize that one command
-          # for Git versions that reject a leading slash as a pattern.
-          python3 - <<'PY'
+          # The lock mixes rooted directories and individual files. Start in
+          # non-cone mode so the unmodified helper can add those patterns.
+          # Fetch the pinned commits even when a release branch has moved.
+          python3 - "$wifi" <<'PY'
+          import json, subprocess, sys
           from pathlib import Path
-          path = Path('migration/build/Ath12kWifi19/tools/fetch-sources.py')
-          source = path.read_text()
-          old = '["git", "-C", str(directory), "sparse-checkout", "add", *source["paths"]]'
-          new = '["git", "-C", str(directory), "sparse-checkout", "add", *paths]'
-          if source.count(old) != 1:
-              raise SystemExit('unexpected Ath12k sparse-checkout command')
-          updated = source.replace(old, new)
-          compile(updated, str(path), 'exec')
-          path.write_text(updated)
+          wifi = Path(sys.argv[1])
+          lock = json.loads((wifi / 'tools/source-lock.json').read_text())
+          for name in ('linux', 'freebsd'):
+              pin = lock[name]
+              dest = wifi / 'deps' / name
+              dest.mkdir(parents=True)
+              def git(*args):
+                  subprocess.run(['git', '-C', dest, *args], check=True)
+              git('init', '-q')
+              git('remote', 'add', 'origin', pin['url'])
+              git('sparse-checkout', 'set', '--no-cone', *pin['paths'])
+              git('fetch', '--depth=1', '--filter=blob:none', 'origin', pin['commit'])
+              git('checkout', '-q', '--detach', pin['commit'])
           PY
           bash "$wifi/tools/fetch-sources.sh"
+          test -s "$wifi/out/source-identity.json"
+          test -s "$wifi/deps/linux/drivers/net/wireless/ath/ath11k/pci.c"
           LIUQIN_ATH_WIFI_DIR="$wifi" python3 device/drivers/LiuqinWireless/build-liuqin-wireless.py --mac001
           test -s "$wifi/include/nw_abi.h"
           radio="$PWD/migration/build/mac001-wcn"
@@ -269,6 +276,28 @@ jobs:
         run: |
           source ./env.sh
           cd "$CORE"
+          # Retry only the pinned fetch. Restarting the whole runtime after a
+          # failed fetch leaves an initialized checkout without a valid HEAD.
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('scripts/build-boot-runtime.py')
+          source = path.read_text()
+          fetch = "run('git', '-C', path, 'fetch', '--depth=1', pin.get('mirror', pin['repository']), pin['commit'])"
+          if source.count(fetch) != 1:
+              raise SystemExit('unexpected runtime fetch command')
+          retry = '''import time
+                  for attempt in range(3):
+                      try:
+                          FETCH_PIN
+                          break
+                      except subprocess.CalledProcessError:
+                          if attempt == 2:
+                              raise
+                          time.sleep(5 * (attempt + 1))'''
+          updated = source.replace(fetch, retry.replace('FETCH_PIN', fetch))
+          compile(updated, str(path), 'exec')
+          path.write_text(updated)
+          PY
           ./unixnu build runtime -D ../device --data-ramdisk "$CORE/build/ram-data-14g.dbr"
           runtime=out/liuqin/macos-27.3-26C5035r/liuqin_macos27/runtime
           test -s "$runtime/request.json"
