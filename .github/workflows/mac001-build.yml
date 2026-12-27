@@ -167,6 +167,111 @@ jobs:
           spirv-val --version
           dtc --version
           echo '- PASS: host dependency check' >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up compiler cache for XNU and Mesa
+        id: cache
+        continue-on-error: true
+        run: |
+          set -eo pipefail
+          bindir="$RUNNER_TEMP/mac001-bin"
+          pkg=ccache-4.14.4-darwin
+          archive="$RUNNER_TEMP/$pkg.tar.gz"
+          curl -fsSL --retry 2 --max-time 60 "https://github.com/ccache/ccache/releases/download/v4.14.4/$pkg.tar.gz" -o "$archive"
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$pkg/ccache"
+          "$RUNNER_TEMP/$pkg/ccache" --version
+          # Hash the selected toolchain once, instead of hashing Clang for every object.
+          toolchain=$({ xcodebuild -version; xcrun --sdk macosx --show-sdk-build-version; xcrun --sdk iphoneos --show-sdk-build-version; shasum -a 256 "$(xcrun --find clang)" "$(xcrun --find clang++)"; } | shasum -a 256 | cut -d' ' -f1)
+          echo "prefix=ccache-v1-4.14.4-$RUNNER_OS-$RUNNER_ARCH-$toolchain" >> "$GITHUB_OUTPUT"
+          echo "CCACHE_COMPILERCHECK=string:$toolchain" >> "$GITHUB_ENV"
+          echo 'CCACHE_MAXSIZE=2G' >> "$GITHUB_ENV"
+          touch "$RUNNER_TEMP/ccache.conf"
+          echo "CCACHE_CONFIGPATH=$RUNNER_TEMP/ccache.conf" >> "$GITHUB_ENV"
+          # XNU's -MJ records are consumed by the driver builds. Generate a fresh
+          # record even on a hit. Only send the object and depfile to ccache.
+          cat > "$bindir/xnu-cc" <<'SH'
+          #!/bin/bash
+          set -e
+          compiler=$1
+          shift
+          original=("$@")
+          plain() { exec "$compiler" "${original[@]}"; }
+          case ${compiler##*/} in clang|clang++) ;; *) plain ;; esac
+          args=()
+          record=
+          compile=no
+          while (( $# )); do
+            case $1 in
+              -MJ) [[ $# -ge 2 && -z $record ]] || plain; record=$2; shift 2; continue ;;
+              -MJ*|-fdriver-only|--) plain ;;
+              -c) compile=yes ;;
+            esac
+            args+=("$1")
+            shift
+          done
+          [[ $compile == yes && $record == *.json ]] || plain
+          json=$("$compiler" "${args[@]}" -MJ - -fdriver-only 2>/dev/null) || plain
+          marker=', "-fdriver-only"'
+          [[ $json == '{ '* && $json == *'"arguments": ['* && $json == *"$marker"* && $json != *$'\n'* ]] || plain
+          json=${json/"$marker"/}
+          [[ $json != *-fdriver-only* ]] || plain
+          printf '%s\n' "$json" > "$record"
+          exec ccache "$compiler" "${args[@]}"
+          SH
+          chmod +x "$bindir/xnu-cc"
+          cat > "$bindir/cache-report" <<'SH'
+          #!/bin/bash
+          set -eo pipefail
+          echo "### $1 compiler cache" >> "$GITHUB_STEP_SUMMARY"
+          ccache -s | sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
+          if ccache --print-stats | awk '$1 == "cache_miss" && $2 > 0 { ok=1 } END { exit !ok }'; then
+            echo 'populated=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$1 produced no new cache entries."
+          fi
+          SH
+          chmod +x "$bindir/cache-report"
+          if [[ '${{ inputs.kernel_only }}' != true ]]; then
+            # Meson requires an explicit launcher in the cross file. Keep the
+            # real CXX path for the upstream compiler identity and link tools.
+            python3 - <<'PY'
+          from pathlib import Path
+          path = Path('core/UniXNU/scripts/build-turnip-darwin.py')
+          src = path.read_text()
+          old = "% (find('clang'), find('clang++'), find('clang'), find('ar'), find('strip'))"
+          if src.count(old) != 1:
+              raise SystemExit('unexpected Mesa cross file generator')
+          new = "% (['ccache', find('clang')], ['ccache', find('clang++')], ['ccache', find('clang')], find('ar'), find('strip'))"
+          updated = src.replace(old, new)
+          compile(updated, str(path), 'exec')
+          path.write_text(updated)
+          PY
+          fi
+          mv "$RUNNER_TEMP/$pkg/ccache" "$bindir/ccache"
+      - name: Check XNU cache compatibility with Apple Clang
+        id: xnu_probe
+        if: steps.cache.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set -eo pipefail
+          export PATH="$RUNNER_TEMP/mac001-bin:$PATH"
+          export CCACHE_DIR="$RUNNER_TEMP/ccache-probe"
+          mkdir -p "$RUNNER_TEMP/xnu-probe"
+          cd "$RUNNER_TEMP/xnu-probe"
+          printf 'int probe(void) { return 42; }\n' > probe.c
+          cc=$(xcrun --sdk iphoneos --find clang)
+          flags=(-target arm64e-apple-ios17.0 -ffreestanding -c -MD -MF probe.d -MJ probe.o.json -MP probe.c)
+          "$cc" "${flags[@]}"
+          mkdir reference
+          mv probe.o probe.d probe.o.json reference/
+          for pass in cold warm; do
+            rm -f probe.o probe.d probe.o.json
+            xnu-cc "$cc" "${flags[@]}"
+            cmp reference/probe.o probe.o
+            cmp reference/probe.d probe.d
+            cmp <(tr -d '\r' < reference/probe.o.json) <(tr -d '\r' < probe.o.json)
+          done
+          ccache -s
+          ccache --print-stats | awk '$1 ~ /^(direct|preprocessed)_cache_hit$/ { hits += $2 } END { exit (hits != 1) }'
       - name: Fetch required IPSW components and prepare build tree
         id: tree
         timeout-minutes: 20
@@ -305,9 +410,26 @@ jobs:
           test "$object_count" -gt 100
           echo "Ath12k revision: $rev, Wi-Fi objects: $object_count"
           echo '- PASS: Ath12k Wi-Fi source, ABI headers and WCN6855 objects' >> "$GITHUB_STEP_SUMMARY"
+      - name: Restore XNU objects
+        id: xnu_restore
+        if: steps.xnu_probe.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-xnu
+          key: ${{ steps.cache.outputs.prefix }}-xnu-${{ env.UPSTREAM }}-${{ github.sha }}
+          restore-keys: ${{ steps.cache.outputs.prefix }}-xnu-
       - name: Compile the bootstrap kernel
+        id: kernel
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache-xnu
         run: |
           source ./env.sh
+          if [[ '${{ steps.xnu_probe.outcome }}' == success ]] && ccache -z; then
+            export CCACHE="$RUNNER_TEMP/mac001-bin/xnu-cc"
+          else
+            echo '::warning::XNU compiler cache unavailable. Using the original compiler commands.'
+          fi
           cd "$CORE"
           ./unixnu build kernel -D ../device --data-ramdisk "$CORE/build/ram-data-14g.dbr" > "$RUNNER_TEMP/kernel.log" 2>&1 || {
             tail -60 "$RUNNER_TEMP/kernel.log"
@@ -322,11 +444,39 @@ jobs:
           file "$kernel" | tee -a "$GITHUB_STEP_SUMMARY"
           file "$kernel" | grep -q 'Mach-O.*arm64'
           echo '- PASS: bootstrap kernel' >> "$GITHUB_STEP_SUMMARY"
+      - name: Report XNU cache hits
+        id: xnu_stats
+        if: ${{ !cancelled() && steps.xnu_probe.outcome == 'success' && steps.kernel.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache-xnu
+        run: PATH="$RUNNER_TEMP/mac001-bin:$PATH" cache-report XNU
+      - name: Save XNU objects
+        if: ${{ !cancelled() && steps.xnu_stats.outputs.populated == 'true' && steps.xnu_restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-xnu
+          key: ${{ steps.cache.outputs.prefix }}-xnu-${{ env.UPSTREAM }}-${{ github.sha }}
+      - name: Restore Mesa objects
+        id: mesa_restore
+        if: ${{ !cancelled() && !inputs.kernel_only && steps.seed.outcome == 'success' && steps.cache.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-mesa
+          key: ${{ steps.cache.outputs.prefix }}-mesa-${{ env.UPSTREAM }}-${{ github.sha }}
+          restore-keys: ${{ steps.cache.outputs.prefix }}-mesa-
       - name: Generate and check the default desktop runtime
         id: desktop
         if: ${{ !cancelled() && !inputs.kernel_only && steps.seed.outcome == 'success' }}
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache-mesa
         run: |
           source ./env.sh
+          if [[ '${{ steps.cache.outcome }}' == success ]]; then
+            ccache -z || export CCACHE_DISABLE=1
+          fi
           cd "$CORE"
           # Retry only the pinned fetch. Restarting the whole runtime after a
           # failed fetch leaves an initialized checkout without a valid HEAD.
@@ -374,6 +524,20 @@ jobs:
           test -s "$runtime/request.json"
           test -s "$runtime/desktop-addon.bin"
           echo '- PASS: default desktop runtime' >> "$GITHUB_STEP_SUMMARY"
+      - name: Report Mesa cache hits
+        id: mesa_stats
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' && steps.desktop.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache-mesa
+        run: PATH="$RUNNER_TEMP/mac001-bin:$PATH" cache-report Mesa
+      - name: Save Mesa objects
+        if: ${{ !cancelled() && steps.mesa_stats.outputs.populated == 'true' && steps.mesa_restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ccache-mesa
+          key: ${{ steps.cache.outputs.prefix }}-mesa-${{ env.UPSTREAM }}-${{ github.sha }}
       - name: Build and verify the upstream reference root image on the runner
         if: ${{ !cancelled() && !inputs.kernel_only && steps.tree.outcome == 'success' }}
         run: |
