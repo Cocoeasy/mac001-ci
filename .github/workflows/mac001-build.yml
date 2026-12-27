@@ -42,10 +42,15 @@ jobs:
         run: |
           python3 --version
           rustup component add llvm-tools-preview rust-src
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src --no-self-update
           llvmbin="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')/bin"
           test -x "$llvmbin/llvm-objcopy"
           bindir="$RUNNER_TEMP/mac001-bin"
           mkdir -p "$bindir"
+          # Use rustup proxies even if the host exposes a direct toolchain binary.
+          for proxy in cargo rustc rustdoc; do
+            ln -s "$(command -v rustup)" "$bindir/$proxy"
+          done
           ln -s "$llvmbin/rust-lld" "$bindir/ld.lld"
           "$bindir/ld.lld" --version
           echo "LLD=$bindir/ld.lld" >> "$GITHUB_ENV"
@@ -112,6 +117,27 @@ jobs:
           command -v cmake || brew install cmake
           source ./env.sh
           bash scripts/check-deps-mac001.sh
+          cargo +1.98.0 --version | grep '^cargo 1\.98\.0 '
+          rustc +1.98.0 --version | grep '^rustc 1\.98\.0 '
+          test -s "$(rustc +1.98.0 --print sysroot)/lib/rustlib/src/rust/library/core/src/lib.rs"
+          "$RUST_LLVM/llvm-objcopy" --version
+          llvm-as --version
+          # These two archive builders ignore PATH and assume Homebrew LLVM.
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          llvm = Path(os.environ['RUST_LLVM'])
+          assert llvm.is_absolute() and os.access(llvm / 'llvm-objcopy', os.X_OK)
+          old = "llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'"
+          for path in [Path('core/UniXNU/scripts/build-adreno740-accelerator.py'),
+                       Path('device/scripts/build-liuqin-gop-display-27.py')]:
+              source = path.read_text()
+              if source.count(old) != 1:
+                  raise SystemExit(f'unexpected tool lookup in {path}')
+              updated = source.replace(old, f'llvm = Path({str(llvm)!r})')
+              compile(updated, str(path), 'exec')
+              path.write_text(updated)
+          PY
           glslangValidator --version
           spirv-val --version
           dtc --version
@@ -171,7 +197,8 @@ jobs:
           ./unixnu build kernel -D ../device --data-ramdisk "$CORE/build/ram-data-14g.dbr" > "$RUNNER_TEMP/kernel.log" 2>&1 || {
             tail -60 "$RUNNER_TEMP/kernel.log"
             for log in out/liuqin/macos-27.3-26C5035r/liuqin_macos27/logs/*.log; do
-              grep -Em 5 'fatal error:|error:|command not found|No such file or directory' "$log" || true
+              [[ $log == */kernel-bootstrap.log ]] && continue
+              grep -HE 'fatal error:|error:|command not found|No such file or directory' "$log" | head -5 || true
             done
             exit 1
           }
@@ -229,10 +256,14 @@ jobs:
           PY
           echo '- PASS: reference SHNGROOT and sparse round trip (host only)' >> "$GITHUB_STEP_SUMMARY"
       - name: Compile and check the NativeMetal plugin
-        if: ${{ !cancelled() && steps.desktop.outcome == 'success' }}
+        id: metal
+        if: ${{ !cancelled() && steps.seed.outcome == 'success' }}
         run: |
           source ./env.sh
           tree="$CORE/out/liuqin/macos-27.3-26C5035r/liuqin_macos27/tree"
+          if [[ ! -s "$tree/build/mesa-tu-macos27/build.ninja" ]]; then
+            tree="$LIUQIN_MAC/migration"
+          fi
           python3 migration/scripts/build-native-metal-plugin.py \
             --source "$LIUQIN_MAC/migration/drivers/NativeMetal" --target macos27 \
             --work "$LIUQIN_MAC/migration/build/native-metal-v2-work" --no-seed-cache \
@@ -246,6 +277,14 @@ jobs:
           lipo "$bundle/Contents/MacOS/NativeAdrenoMetal" -verify_arch arm64e
           codesign --verify "$bundle"
           echo '- PASS: NativeMetal arm64e plugin (compile and signature only)' >> "$GITHUB_STEP_SUMMARY"
+      - name: Check upstream graphics and audio addon without wireless inputs
+        if: ${{ !cancelled() && steps.desktop.outcome == 'success' && steps.metal.outcome == 'success' }}
+        run: |
+          source ./env.sh
+          python3 scripts/native-runtime-mac001.py
+          test -s migration/build/runtime/desktop-addon.bin
+          test -s migration/build/runtime/owner-trust.bundle
+          echo '- PASS: graphics and audio addon only, no wireless or boot test' >> "$GITHUB_STEP_SUMMARY"
       - name: Report available space
         if: always()
         run: df -h .
