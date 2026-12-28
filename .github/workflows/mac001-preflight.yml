@@ -7,7 +7,7 @@ permissions: {}
 
 jobs:
   inspect:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 5
     steps:
       - name: Inspect the build host without checking out any source
