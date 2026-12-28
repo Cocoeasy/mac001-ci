@@ -2,13 +2,14 @@
 // and a single fake manifest block exist. Any other read is a test failure.
 #include <cstdint>
 #include <cstddef>
+#include <initializer_list>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #ifdef _WIN32
 #define bzero(p,n) memset(p,0,n)
 #endif
-static const size_t kDataMax = 4096 * 64;
+static const size_t kDataMax = 131072;
 static const int kIOReturnSuccess = 0;
 struct SHA256_CTX {};
 // Tests stop at partition selection. No SHNGROOT digest should be requested.
@@ -16,16 +17,20 @@ static void SHA256_Init(SHA256_CTX *) { abort(); }
 static void SHA256_Update(SHA256_CTX *, const void *, size_t) { abort(); }
 static void SHA256_Final(uint8_t *, SHA256_CTX *) { abort(); }
 static struct { const char *stage; uint64_t first,last; uint32_t magic0,magic1,manifest,windows; } gRootDiagnostic;
-static uint8_t header[4096], entries[16384];
+static uint8_t header[4096], entries[16384], secondary[4096], copyEntries[16384];
+static unsigned failAt, commands;
 static unsigned reads, count;
 static uint64_t expected;
 static int hostRead4k(int lun, uint64_t lba, uint32_t n, void *out) {
   if (lun) abort();
+  if (++commands == failAt) return 1;
   if (lba == 1 && n == 1) memcpy(out,header,4096);
   else if (lba == 2 && n == (count+31)/32 && n <= 4) memcpy(out,entries,4096*n);
+  else if (lba == 30491647 && n == 1) memcpy(out,secondary,4096);
+  else if (lba == 30491643 && n == count/32 && n <= 4) memcpy(out,copyEntries,4096*n);
   else {
     ++reads;
-    if (lba != expected || n != 1) return 1;
+    if (lba != expected || n != 1 || commands != 5) abort();
     memset(out,0,4096);
   }
   return 0;
@@ -50,16 +55,38 @@ static void check(const char *label, bool accept, uint64_t a, uint64_t b,
   if (name) entry(35,name,a,b);
   if (duplicate) entry(2,"hfs",100,199);
   put32(header+88,rootCrc32(entries,count*128)); put32(header+16,rootCrc32(header,92,true));
+  memcpy(secondary,header,sizeof header); memcpy(copyEntries,entries,sizeof entries);
+  put64(secondary+24,backup); put64(secondary+32,1); put64(secondary+72,backup-4);
+  put32(secondary+16,rootCrc32(secondary,92,true));
   if (corrupt) entries[count*128-1]^=1;
   if (badHeader) header[16]^=1;
-  expected=a; reads=0; RootLayout layout{}; const char *why="";
+  expected=a; reads=commands=failAt=0; RootLayout layout{}; const char *why="";
   bool ok=findRootLayout(&layout,&why,target);
   if (ok!=accept || reads!=unsigned(accept) || (ok && (layout.userdataFirst!=a || layout.userdataLast!=b))) {
     fprintf(stderr,"FAIL %s: selected=%d manifest reads=%u (%s)\n",label,ok,reads,why); exit(1);
   }
 }
+static void rejectMirror(const char *label, unsigned fault=0) {
+  reads=commands=0; failAt=fault;
+  RootLayout layout{}; const char *why="";
+  if (findRootLayout(&layout,&why,"hfs") || reads || (fault && commands!=fault)) {
+    fprintf(stderr,"FAIL %s: failure %u, manifest reads=%u\n",label,fault,reads); exit(1);
+  }
+}
 static void suite() {
   check("aligned candidate",true,22102784,30491391,22102783);
+  for (unsigned i=1; i<=4; ++i) rejectMirror("metadata I/O",i);
+  for (unsigned field : {0u,8u,12u,16u,20u,24u,32u,40u,48u,56u,72u,80u,84u,88u}) {
+    secondary[field]^=1;
+    if (field!=16) put32(secondary+16,rootCrc32(secondary,92,true));
+    rejectMirror("secondary header");
+    secondary[field]^=1; put32(secondary+16,rootCrc32(secondary,92,true));
+  }
+  copyEntries[count*128-1]^=1;
+  rejectMirror("last byte of backup array");
+  put32(secondary+88,rootCrc32(copyEntries,count*128));
+  put32(secondary+16,rootCrc32(secondary,92,true));
+  rejectMirror("two internally valid arrays disagree");
   check("unmodified Android",false,0,0,30491642,30491647,nullptr);
   check("undersized",false,22000000,30388606,21999999);
   check("valid synthetic",true,22000000,30388607,21999999);
@@ -81,5 +108,5 @@ int main() {
   count=128; suite();
   count=63; check("unexpected count",false,22102784,30491391,22102783);
   count=96; check("unexpected count",false,22102784,30491391,22102783);
-  puts("PASS liuqin 128 GB, 64/128 GPT entries, rejected invalid GPTs before manifest access");
+  puts("PASS liuqin 128 GB, dual GPT 64/128, rejected invalid GPTs before manifest access");
 }

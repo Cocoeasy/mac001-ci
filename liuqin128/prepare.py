@@ -67,13 +67,23 @@ static bool mac001HfsRange (const char *name, uint64_t start, uint64_t end)
 }}
 
 '''
-    root = root[:root.index('// Find the partition named')] + policy + root[root.index('static bool findRootLayout'):]
+    dual = Path(__file__).with_name('DualGpt.h').read_text(encoding='utf8')
+    root = root[:root.index('// Find the partition named')] + policy + dual + '\n' + root[root.index('static bool findRootLayout'):]
     root = replace(root, 'const char *target = "userdata"', 'const char *target')
     root = replace(root, 'if (!target) target = "userdata";',
                    'if (!target || strcmp (target, "hfs")) { *why = "only hfs is allowed"; return false; }')
-    root = replace(root, 'entriesLba < 2 || entriesLba > 64 || !count || count > 128',
-                   'entriesLba != 2 || (count != 64 && count != 128) || first != 6')
-    root = replace(root, '  bool found = false;', '  uint64_t androidLast = 0;\n  bool found = false;')
+    begin = root.index('  if (hostRead4k (0, 1, 1, gScratch)')
+    end = root.index('  bool found = false;', begin)
+    root = root[:begin] + '''  if (mac001ReadGpt (gScratch, why)) return false;
+  const uint8_t *primary = gScratch + 4 * 4096;
+  const uint64_t first = le64 (primary + 40), last = le64 (primary + 48);
+  const uint32_t count = le32 (primary + 80);
+  layout->gptHeaderCrc = le32 (primary + 16);
+  layout->gptEntriesCrc = le32 (primary + 88);
+  layout->gptEntriesLba = le64 (primary + 72);
+  layout->gptEntryCount = count;
+  uint64_t androidLast = 0;
+''' + root[end:]
     root = replace(root, '    bool match = entry[56', '''    static const uint8_t androidName[] = {'u',0,'s',0,'e',0,'r',0,'d',0,'a',0,'t',0,'a',0,0,0};
     if (!memcmp (entry + 56, androidName, sizeof (androidName))) {
       if (androidLast || entryFirst != 2758144ULL) {
@@ -83,8 +93,6 @@ static bool mac001HfsRange (const char *name, uint64_t start, uint64_t end)
       androidLast = entryLast;
     }
     bool match = entry[56''')
-    root = replace(root, 'if (first < entriesLba + blocks ||',
-                   f'if (backup != {LUN_BLOCKS-1}ULL || last != {LAST_USABLE}ULL || first < entriesLba + blocks ||')
     root = replace(root, '  gRootDiagnostic.first = layout->userdataFirst;', '''  if (!androidLast || androidLast >= layout->userdataFirst ||
       !mac001HfsRange (target, layout->userdataFirst, layout->userdataLast)) {
     *why = "unexpected liuqin 128 GB hfs range";
@@ -108,6 +116,31 @@ static bool mac001HfsRange (const char *name, uint64_t start, uint64_t end)
         driver = replace(driver, 'strcmp(rootPartitionName(), "hfs") || gStoreGeometry.first != 53343227ULL ||'
                          + gap + 'gStoreGeometry.last != 61731834ULL',
                          '!mac001HfsRange (rootPartitionName (), gStoreGeometry.first, gStoreGeometry.last)')
+    # Data already calls this before opening and again after initialization.
+    # Give the log/export path its own check. Neither may reuse root I/O scratch.
+    begin = driver.index('// Re-read the GPT header and entry array')
+    end = driver.index('// Root window requests', begin)
+    driver = driver[:begin] + driver[end:]
+    before_log = driver.index('// Returns 1 with the window\'s first absolute')
+    driver = driver[:before_log] + '''extern "C" unsigned native_ufs_store_gpt_check (void)
+{
+  if (!gStoreGeometry.valid || !gHost.ready) return 1;
+  uint8_t *work = static_cast<uint8_t *> (IOMallocData (kMacGptBytes));
+  if (!work) return 10;
+  const char *why = "";
+  unsigned status = mac001ReadGpt (work, &why);
+  const uint8_t *primary = work + 4 * 4096;
+  if (!status && (le32 (primary + 16) != gStoreGeometry.headerCrc ||
+                  le32 (primary + 88) != gStoreGeometry.entriesCrc ||
+                  le64 (primary + 72) != gStoreGeometry.entriesLba ||
+                  le32 (primary + 80) != gStoreGeometry.entryCount)) status = 11;
+  IOFreeData (work, kMacGptBytes);
+  return status;
+}
+
+''' + driver[before_log:]
+    driver = replace(driver, '  else if (gLogRegionBlocks) reason = "already open";', '''  else if (gLogRegionBlocks) reason = "already open";
+  else if (native_ufs_store_gpt_check ()) reason = "GPT changed before log open";''')
     return root, driver
 
 
@@ -126,7 +159,20 @@ def host_verifier():
     variant = 'init' if expect_reset else 'main'
     work = HERE / 'build/mac001' / variant
     assert len(payload) == rsize and payload == (work / 'liuqin-mac001-payload.bin').read_bytes()
-    assert b'unexpected liuqin 128 GB hfs range' in (work / 'payload/kernel.macho').read_bytes()''')
+    kernel = (work / 'payload/kernel.macho').read_bytes()''')
+    verify = replace(verify, 'def check_boot(name, expect_reset):', '''def check_profile(kernel, payload, segs, virt_base, kernel_end):
+    # mkpayload_v3 places ADT and the non-kernel pieces after kernel_end.
+    for marker in (b'unexpected liuqin 128 GB hfs range', b'liuqin 128 GB backup GPT mismatch',
+                   b'GPT changed before log open'):
+        assert marker in kernel, marker
+        assert any(virt_base <= vm and vm + vs <= kernel_end and 0 < fs <= vs
+                   and off + fs <= len(payload) and payload.find(marker, off, off + fs) >= 0
+                   for vm, vs, off, fs in segs), marker
+
+
+def check_boot(name, expect_reset):''')
+    verify = replace(verify, '    adt_blob = next(', '''    check_profile(kernel, payload, segs, virt_base, kernel_end)
+    adt_blob = next(''')
     verify = replace(verify, "    assert 'data-reset=2' not in args", '''    assert len(cmdline) <= 1000
     assert not any(a.split('=', 1)[0] == 'ufs-bench' for a in args)
     for key, value in [('ufsroot', 'hfs'), ('data-persist', '2'), ('wifi', '0'),
