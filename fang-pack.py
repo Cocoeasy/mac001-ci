@@ -53,7 +53,18 @@ CORE_STEPS = {
     'boot image': "log('step pack')",
     'release verification': "log('step verify')",
 }
-MARKERS = {f'CI-PACK: {name}'.encode(): name for name in (*PACK_STEPS, *CORE_STEPS)}
+FW_STEPS = {
+    'firmware config': 'fw, config = uefi_config(ctx, uefi)',
+    'firmware submodules': "run(['git', '-C', uefi, 'submodule',",
+    'firmware preflight': "run(['python3', script,",
+    'firmware defines': "defines = {'FD_BASE':",
+    'firmware BaseTools': "run(['make', '-C', tools",
+    'firmware environment': "conf = ctx.work / 'edk2-conf'",
+    'firmware patches': "for patch in fw.get('patches',",
+    'firmware EDK II': 'run(command, cwd=uefi,',
+    'firmware output': 'fd = fd_path(ctx, uefi, target)',
+}
+MARKERS = {f'CI-PACK: {name}'.encode(): name for name in (*PACK_STEPS, *CORE_STEPS, *FW_STEPS)}
 
 
 def instrument(text, steps, python=False):
@@ -70,6 +81,17 @@ def instrument(text, steps, python=False):
     return ''.join(lines)
 
 
+def prepare_firmware(device, uefi):
+    # UniXNU reads this before the board preflight installs the full overlay.
+    # Both variants share the config, not the platform memory map.
+    relative = Path('Resources/Configs/liuqin.toml')
+    source, dest = device / 'firmware' / relative, uefi / relative
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not dest.exists():
+        shutil.copyfile(source, dest)
+    require(source.read_bytes() == dest.read_bytes(), 'Unexpected UEFI configuration')
+
+
 def diagnose(log, pack=False):
     # Never copy raw output, command arguments, paths or exception text to Actions.
     end = log.tell()
@@ -83,10 +105,25 @@ def diagnose(log, pack=False):
                 print('Mac pack: entered ' + part)
     log.seek(max(start, end - 131072))
     data = log.read().lower()
-    if pack:
+    if part.startswith('firmware'):
+        # Inspect only the failed step, including EDK diagnostics before the tail.
+        log.seek(start)
+        known = ('missing file:', 'no such file', 'does not apply', 'file not found',
+                 'error 000e', 'error 4000', 'error 7000', 'error f002', 'error 3000',
+                 'undefined symbol', 'fatal error:', ': error:', 'missing or not',
+                 'touch firmware identity mismatch', 'high dram map descriptor missing',
+                 'build-liuqin-dtb.py failed', 'check-liuqin.py failed')
+        while line := log.readline(65536):
+            lower = line.lower()
+            first = next((key for key in known if key.encode() in lower), None)
+            if first:
+                print('Mac pack: first firmware signal: ' + first)
+                break
+    elif pack:
         # Prefer the last diagnostic over unrelated progress text.
         data = b'\n'.join(data.splitlines()[-20:])
-    signals = ('no space left', 'out of memory', 'killed: 9', 'permission denied',
+    signals = ('missing file:', 'missing or not', 'error 7000', 'error f002', ': error:',
+               'no space left', 'out of memory', 'killed: 9', 'permission denied',
                'command not found', 'no such file', 'no module named', 'rate limit',
                'timed out', 'could not resolve', 'connection reset', 'not every tool',
                'does not apply', 'sha256 mismatch', 'checksum mismatch', 'not found', 'unsatisfiable',
@@ -244,6 +281,9 @@ def build():
     stage('sources', 8, *command, 'sources')
     revision('UniXNU', CORE)
     revision('uefi-sheng', UEFI)
+    prepare_firmware(Path('device'), Path('uefi-sheng'))
+    fw = Path('UniXNU/scripts/unixnu/firmware.py')
+    fw.write_text(instrument('import sys\n' + fw.read_text(), FW_STEPS, python=True))
     # Build before downloading large images. Only the signed bundle is used later.
     with tempfile.TemporaryDirectory(dir='.') as tmp:
         work = Path('turnip-metal/work')
