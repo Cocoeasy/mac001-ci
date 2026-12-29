@@ -28,22 +28,84 @@ def free():
     return min(shutil.disk_usage(p).free for p in ('.', os.environ['TMPDIR'])) / 2**30
 
 
-def diagnose(log):
+# Insert only stderr breadcrumbs in the temporary checkouts. Keep upstream
+# commands, arguments, working directories, validation and exit handling intact.
+PACK_STEPS = {
+    'blank seed': '[ -f "$P/blank.dbr" ]',
+    'seed templates': '[ -f "$P/seed/sizes.json" ]',
+    'status app': 'bash "$DEVICE/scripts/build-status-app.sh"',
+    'device package': 'cd "$DEVICE"; nice -n 10 bash scripts/package.sh',
+    'boot check': 'after=$(shasum -a 256',
+    'base copy': 'rm -rf "$P/base";',
+    'installer assembly': 'python3 "$DEVICE/scripts/make-installer-pack.py"',
+}
+CORE_STEPS = {
+    'dependencies': "log('step deps')",
+    'preflight': "log('step preflight')",
+    'patches': "log('step patches')",
+    'build setup': "log('step build')",
+    'runtime': 'runtime.prepare(ctx,',
+    'kernel': 'adreno_abi = kernel.build(ctx,',
+    'prelink': 'kernel.prelink(ctx,',
+    'package': 'package.build(ctx,',
+    'payload': 'payload.build(ctx)',
+    'firmware': 'firmware.build(ctx,',
+    'boot image': "log('step pack')",
+    'release verification': "log('step verify')",
+}
+MARKERS = {f'CI-PACK: {name}'.encode(): name for name in (*PACK_STEPS, *CORE_STEPS)}
+
+
+def instrument(text, steps, python=False):
+    lines = text.splitlines(keepends=True)
+    for name, prefix in steps.items():
+        matches = [i for i, line in enumerate(lines) if line.lstrip().startswith(prefix)]
+        require(len(matches) == 1, 'Unexpected recipe near ' + name)
+        i = matches[0]
+        indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
+        marker = repr('CI-PACK: ' + name)
+        command = (f'print({marker}, file=sys.stderr, flush=True)' if python
+                   else f'echo {marker} >&2')
+        lines.insert(i, indent + command + '\n')
+    return ''.join(lines)
+
+
+def diagnose(log, pack=False):
     # Never copy raw output, command arguments, paths or exception text to Actions.
-    log.seek(max(0, log.tell() - 131072))
+    end = log.tell()
+    start, part = 0, 'pack entry'
+    if pack:
+        log.seek(0)
+        while line := log.readline(65536):
+            marker = MARKERS.get(line.strip())
+            if marker:
+                start, part = log.tell(), marker
+                print('Mac pack: entered ' + part)
+    log.seek(max(start, end - 131072))
     data = log.read().lower()
+    if pack:
+        # Prefer the last diagnostic over unrelated progress text.
+        data = b'\n'.join(data.splitlines()[-20:])
     signals = ('no space left', 'out of memory', 'killed: 9', 'permission denied',
                'command not found', 'no such file', 'no module named', 'rate limit',
                'timed out', 'could not resolve', 'connection reset', 'not every tool',
-               'does not apply', 'sha256', 'checksum', 'not found', 'unsatisfiable',
-               'missing', 'failed to solve', 'libmamba', 'rustup', 'curl: (22)',
+               'does not apply', 'sha256 mismatch', 'checksum mismatch', 'not found', 'unsatisfiable',
+               'filenotfounderror', 'calledprocesserror', 'keyerror', 'runtimeerror', 'oserror',
+               'undefined symbols', 'ld: ', 'fatal error:', 'make: ***', 'build.py...',
+               'firmware volume not found', 'kernel not found', 'configuration fragment missing',
+               'build script missing', 'output missing', 'differs from the manifest',
+               'the boot partition holds', 'kernel command line is', 'boot.img did not change',
+               'the manifest differs', 'the payload differs', 'not in the ipsw',
+               'not one for the installer', 'not a zip file', 'badzipfile', 'zstd:',
+               'missing:', 'failed to solve', 'libmamba', 'rustup', 'curl: (22)',
                'fatal:', 'syntaxerror', 'typeerror', 'valueerror', 'assertionerror',
                'unbound variable', 'operation not permitted', 'cmake error', 'another digest',
                'missing: ipsw', 'missing: python3', 'missing: mcopy', 'missing: fastboot',
                'missing: uefi-toolchain', 'missing: rustup', 'mipadtools did not build',
                'hdiutil:', 'diskutil:', 'ninja: build stopped', 'xcrun: error',
                'http error 403', 'http error 404', 'http error 429', 'http error 503')
-    return ', '.join(word for word in signals if word.encode() in data) or 'unclassified'
+    summary = ', '.join(word for word in signals if word.encode() in data) or 'unclassified'
+    return f'{part}: {summary}' if pack else summary
 
 
 def stage(label, allocation, *cmd):
@@ -78,7 +140,8 @@ def stage(label, allocation, *cmd):
         after = free()
         print(f'{label}: exit {code}, {after:.2f} GiB free, sampled minimum {min(low, after):.2f}')
         if code:
-            raise SystemExit(f'{label}: {diagnose(log)}')
+            summary = diagnose(log, pack=label == 'Mac pack')
+            raise SystemExit(f'{label}: {summary}')
         require(after >= RESERVE, f'{label}: disk reserve reached')
 
 
@@ -195,6 +258,9 @@ def build():
     stage('images', 30, *command, 'images')
     stage('prepare tables', 13.50, *command, 'prepare_ci')
     stage('root image', 16.40, *command, 'system')
+    cli = Path('UniXNU/scripts/unixnu/cli.py')
+    cli.write_text(instrument(cli.read_text(), CORE_STEPS, python=True))
+    driver.write_text(instrument(driver.read_text(), PACK_STEPS))
     stage('Mac pack', 10, *command, 'pack', VERSION)
     stage('variant check', 0, 'tools/env/bin/python3', '-I', '-c', '''
 import tomllib
