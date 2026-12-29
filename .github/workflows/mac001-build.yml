@@ -1,40 +1,94 @@
-name: liuqin 8 GB Mac pack
-run-name: liuqin 8+128 / 0.1.7 / Mac pack (no uploads)
+name: liuqin 8 GB pack
+run-name: liuqin 8+128 / 0.1.7 / ${{ inputs.phase }}
 on:
   workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        description: Component to build
+        options: [linux, mac]
+        required: true
+      recipient:
+        type: string
+        description: Public age recipient
+        required: true
 permissions: {}
 concurrency:
   group: liuqin-fang-mac-pack
   cancel-in-progress: false
 jobs:
   pack:
-    if: github.repository == 'Cocoeasy/mac001-ci' && github.ref == 'refs/heads/build/fang-8gb-ci'
-    runs-on: macos-26
+    if: github.repository == 'Cocoeasy/mac001-ci' && github.ref == 'refs/heads/build/fang-8gb-ci' && github.actor_id == '160423590' && (inputs.phase == 'linux' || inputs.phase == 'mac')
+    permissions:
+      contents: write
+    runs-on: ${{ inputs.phase == 'mac' && 'macos-26' || 'ubuntu-24.04' }}
     timeout-minutes: 350
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      RECIPIENT: ${{ inputs.recipient }}
+      PHASE: ${{ inputs.phase }}
     steps:
-      - name: Check runner and fetch only the build driver from this commit
+      - name: Check hosted runner, recipient and pinned tools
         shell: bash
         run: |
           set -euo pipefail
-          [[ $(uname -m) == arm64 ]]
+          umask 077
+          [[ '${{ runner.environment }}' == github-hosted && $RECIPIENT =~ ^age1[a-z0-9]{58}$ ]]
           sudo -n true
-          [[ '${{ runner.environment }}' == github-hosted ]]
-          [[ -d "$DEVELOPER_DIR/Platforms/iPhoneOS.platform" ]]
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk macosx --show-sdk-version
-          python3 --version
+          if [[ $PHASE == mac ]]; then
+            [[ $(uname -m) == arm64 ]]
+            export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+            [[ -d "$DEVELOPER_DIR/Platforms/iPhoneOS.platform" ]]
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            xcrun --sdk macosx --show-sdk-version
+            os=darwin-arm64
+            digest=4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
+          else
+            [[ $(uname -m) == x86_64 ]]
+            os=linux-amd64
+            digest=63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+          fi
+          curl -fsSL --retry 3 --max-time 120 "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-$os.tar.gz" -o age.tar.gz
+          echo "$digest  age.tar.gz" | shasum -a 256 -c -
+          tar -xzf age.tar.gz age/age
+          age/age -r "$RECIPIENT" </dev/null >/dev/null
           git init -q ci
           git -C ci fetch --no-tags -q --depth 1 https://github.com/Cocoeasy/mac001-ci.git "$GITHUB_SHA"
           [[ $(git -C ci rev-parse FETCH_HEAD) == "$GITHUB_SHA" ]]
           git -C ci show "$GITHUB_SHA:fang-pack.py" > fang-pack.py
-      - name: Build 8 GB Tianma pack with disk guards and summary-only diagnostics
+          git -C ci show "$GITHUB_SHA:fang-linux.sh" > fang-linux.sh
+      - name: Build Linux with placeholder and seal
+        if: inputs.phase == 'linux'
         shell: bash
-        env:
-          CI_HOST_TYPE: ${{ runner.environment }}
         run: |
           set -euo pipefail
           umask 077
-          python3 -I -u fang-pack.py
+          bash fang-linux.sh
+          python3 -I -u fang-pack.py linux "$RECIPIENT"
+      - name: Build, validate and seal the 8 GB Tianma pack
+        if: inputs.phase == 'mac'
+        shell: bash
+        env:
+          CI_HOST_TYPE: ${{ runner.environment }}
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I -u fang-pack.py "$RECIPIENT"
+      - name: Deliver only ciphertext to an unpublished draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ -s sealed.age && ! -L sealed.age ]]
+          [[ $(head -c 21 sealed.age) == age-encryption.org/v1 ]]
+          tag="liuqin-transfer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          api="repos/$GITHUB_REPOSITORY/releases"
+          id=$(gh api -X POST "$api" -f tag_name="$tag" -f name="$tag" -f target_commitish="$GITHUB_SHA" -F draft=true --jq 'select(.draft == true) | .id')
+          [[ $id =~ ^[0-9]+$ ]]
+          digest=$(shasum -a 256 sealed.age | cut -d' ' -f1)
+          remote=$(gh api -X POST "https://uploads.github.com/$api/$id/assets?name=sealed.age" -H 'Content-Type: application/octet-stream' --input sealed.age --jq 'select(.state == "uploaded") | .digest')
+          [[ $remote == "sha256:$digest" ]]
+          [[ $(gh api "$api/$id" --jq .draft) == true ]]
+          echo 'Encrypted transfer verified'

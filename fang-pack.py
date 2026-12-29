@@ -1,4 +1,4 @@
-"""Build and validate a disposable Mac pack, never export its contents."""
+"""Build a disposable Mac pack. Only an explicitly requested, validated pack may be sealed."""
 from contextlib import suppress
 import hashlib
 import json
@@ -9,6 +9,8 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import sys
+import zipfile
 
 DEVICE = 'e2381adf2239e251fda1be57365df6799e0df867'
 CORE = '733ec93c4b6e41e9b08eef71c7062a9f4758418f'
@@ -238,7 +240,7 @@ def verify_pack(folder):
     require('26C5035r' in info['name'], 'Wrong OS build')
     require([w['name'] for w in info['system']['windows']] == ['OS', 'SystemOS', 'App'],
             'Incomplete system layout')
-    require({'manifest.bin', 'payload.zst', 'front.bin', 'tail.dtb', 'page.bin'} <= info['files'].keys(),
+    require(set(info['files']) == PACK_FILES,
             'Missing pack inputs')
     for name, digest in info['files'].items():
         require(Path(name).name == name and file_hash(folder / name) == digest,
@@ -254,10 +256,40 @@ for gib in range(24, 481, 4):
     if for_size(Path(sys.argv[1]), gib)[1] != gib * 2**30:
         raise SystemExit(1)
 ''', folder / 'seed')
-    print('Validated: 8GB/128GB Mac pack, 3 windows, 115 templates. No upload.')
+    print('Validated: 8GB/128GB Mac pack, 3 windows, 115 templates.')
 
 
-def build():
+PACK_FILES = {'front.bin', 'manifest.bin', 'page.bin', 'payload.zst', 'tail.dtb'}
+PACK_PATHS = PACK_FILES | {'pack.json', 'seed/seed.dbr', 'seed/sizes.bin', 'seed/sizes.json'}
+
+
+def seal(folder, target, age, recipient, names):
+    require(folder.resolve() == folder.absolute() and not folder.is_symlink(), 'Unsafe source path')
+    entries = {p.relative_to(folder).as_posix(): p for p in folder.rglob('*')}
+    directories = {'seed'} if names == PACK_PATHS else set()
+    require(set(entries) == names | directories, 'Unexpected export layout')
+    for name, path in entries.items():
+        require(not path.is_symlink() and (path.is_dir() if name in directories else
+                path.is_file() and path.stat().st_nlink == 1 and path.stat().st_size > 0), 'Unsafe export entry')
+    require(sum(entries[n].stat().st_size for n in names) < 512 * 2**20, 'Export too large')
+    if names == PACK_PATHS:
+        require(set(json.loads(entries['pack.json'].read_bytes())['files']) == PACK_FILES, 'Unexpected pack hashes')
+    else:
+        about = json.loads(entries['base.json'].read_bytes())
+        image = entries['base.img']
+        require(about['version'] == VERSION and about['size'] == image.stat().st_size and
+                about['sha256'] == file_hash(image), 'Invalid Linux base')
+    with tempfile.TemporaryFile() as spool:
+        with zipfile.ZipFile(spool, 'w') as archive:
+            for name in sorted(names):
+                archive.write(entries[name], name)
+        spool.seek(0)
+        with target.open('xb') as encrypted:
+            subprocess.run([age, '-r', recipient], stdin=spool, stdout=encrypted, check=True)
+    print('Sealed SHA256:', file_hash(target))
+
+
+def build(parent, recipient):
     # Only fixed public sources. The build does not need Actions credentials or files.
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'DEVELOPER_DIR')}
     os.environ.clear()
@@ -312,10 +344,17 @@ if not (board['firmware']['defines']['LIUQIN_RAM_GB'] == '8' and
         board['payload']['adt']['owned_memory_size'] == '0x100000000'):
     raise SystemExit(1)
 ''')
-    verify_pack(Path('pack') / VERSION)
+    folder = Path('pack') / VERSION
+    verify_pack(folder)
+    if recipient:
+        seal(folder, parent / 'sealed.age', parent / 'age/age', recipient, PACK_PATHS)
 
 
-if __name__ == '__main__':
+if __name__ == '__main__' and sys.argv[1:] == ['pins']:
+    print(DEVICE, VERSION)
+elif __name__ == '__main__' and sys.argv[1:2] == ['linux']:
+    seal(Path('linux-base'), Path('sealed.age'), Path('age/age'), sys.argv[2], {'base.img', 'base.json'})
+elif __name__ == '__main__':
     require(platform.system() == 'Darwin' and platform.machine() == 'arm64' and
             os.environ.get('GITHUB_ACTIONS') == 'true' and
             os.environ.get('CI_HOST_TYPE') == 'github-hosted', 'Requires a hosted arm64 Mac')
@@ -325,7 +364,7 @@ if __name__ == '__main__':
         with tempfile.TemporaryDirectory(dir=parent) as project:
             try:
                 os.chdir(project)
-                build()
+                build(parent, sys.argv[1] if len(sys.argv) == 2 else '')
             finally:
                 os.chdir(parent)
     except Exception as exc:
