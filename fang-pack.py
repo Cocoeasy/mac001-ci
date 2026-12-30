@@ -12,11 +12,12 @@ import tempfile
 import sys
 import zipfile
 
-DEVICE = 'e2381adf2239e251fda1be57365df6799e0df867'
+DEVICE = '2fb677b86f3b596c5c1e29800a3d9e881b9ea33f'
 CORE = '733ec93c4b6e41e9b08eef71c7062a9f4758418f'
 UEFI = 'f8cd5789f33614fabee0901fbb512b050efbaa58'
 SOURCE = 'https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos.git'
-VERSION = '0.1.7'
+VERSION = '0.2.6'
+PATCH = '3d370e9efe67f346c2d0a566af9a65a3ebaa94a0629d34b388834f2e03682cba'
 JOBS = '3'
 RESERVE = 8  # GiB, in addition to the estimated next allocation
 
@@ -39,7 +40,6 @@ PACK_STEPS = {
     'device package': 'cd "$DEVICE"; nice -n 10 bash scripts/package.sh',
     'boot check': 'after=$(shasum -a 256',
     'base copy': 'rm -rf "$P/base";',
-    'installer assembly': 'python3 "$DEVICE/scripts/make-installer-pack.py"',
 }
 CORE_STEPS = {
     'dependencies': "log('step deps')",
@@ -180,6 +180,15 @@ def stage(label, allocation, *cmd):
         print(f'{label}: exit {code}, {after:.2f} GiB free, sampled minimum {min(low, after):.2f}')
         if code:
             summary = diagnose(log, pack=label == 'Mac pack')
+            # Report line numbers only for known public source files.
+            import re
+            log.seek(0)
+            seen = set()
+            for line in iter(lambda: log.readline(65536), b''):
+                match = re.search(rb'(CpuFreqProbe|LiuqinStatus|Interaction[A-Za-z]+|ThermalProbe|TouchProbe|LoginFirst|PongAdrenoPlatform|GopFramebuffer|LiuqinRefresh)\.(cpp|h|c|m):\d+:\d+: (fatal )?error:', line)
+                if match and len(seen) < 12 and match[0] not in seen:
+                    print(match[0].decode())
+                    seen.add(match[0])
             raise SystemExit(f'{label}: {summary}')
         require(after >= RESERVE, f'{label}: disk reserve reached')
 
@@ -202,9 +211,16 @@ def adapt(text):
     change(' JOBS=8 ', f' JOBS={JOBS} ')
     change('UNIXNU_IPSW_JOBS=8 ', f'UNIXNU_IPSW_JOBS={JOBS} ', expected=2)
     change('tools|sources|images|driver|system)', 'tools|sources|images|driver|prepare_ci|system)')
-    start = text.index('\nsystem() {')
+    # Build a disposable boot through package(), no multi-RAM installer or userdata image.
+    start = text.index('\npack() {')
+    template = text.index('  mkdir -p "$P"', start)
+    stop = text.index('  if [ "$(ram_gb)" != 12 ]; then', template)
     end = text.index('\ncase "${1:-}" in', start)
     return text[:start] + '''
+pack() {
+  local version=$1 P="$PROJ/pack" image="$PROJ/UniXNU/out/ipsw/26C5035r/141-22233-021.dmg"
+  test "$(ram_gb)" = 8 && test -s "$image" || exit 1
+''' + text[template:stop] + '''}
 prepare_ci() {
   export UNIXNU_DEVICE="$DEVICE/build/liuqin-device-8gb"
   variant_device >/dev/null
@@ -212,13 +228,6 @@ prepare_ci() {
   python3 scripts/prepare-macos-install.py --page-size 16k
 }
 
-system() {
-  export UNIXNU_DEVICE="$DEVICE/build/liuqin-device-8gb"
-  cd "$DEVICE"
-  python3 scripts/build-userdata-macos.py --page-size 16k
-  test -s "$WORK/userdata/userdata-root.img"
-  test -s "$WORK/userdata/userdata-root.json"
-}
 ''' + text[end:]
 
 
@@ -230,55 +239,40 @@ def file_hash(path):
     return digest.hexdigest()
 
 
-def verify_pack(folder):
-    info = json.loads((folder / 'pack.json').read_bytes())
-    # This PR's description lives in [board], not the pack's top-level label.
-    args = info['kernel_args'].split()
-    require(info['version'] == VERSION and 'gpu-turnip=1' in args and
-            [arg for arg in args if arg.startswith('touch-fw=')] == ['touch-fw=1'],
-            'Wrong pack version, driver or touch variant')
-    require('26C5035r' in info['name'], 'Wrong OS build')
-    require([w['name'] for w in info['system']['windows']] == ['OS', 'SystemOS', 'App'],
-            'Incomplete system layout')
-    require(set(info['files']) == PACK_FILES,
-            'Missing pack inputs')
-    for name, digest in info['files'].items():
-        require(Path(name).name == name and file_hash(folder / name) == digest,
-                'Invalid pack file')
-    seed = json.loads((folder / 'seed/sizes.json').read_bytes())
-    require(set(seed['sizes']) == {str(n) for n in range(24, 481, 4)}, 'Incomplete Data templates')
-    stage('template check', 0, 'tools/env/bin/python3', '-I', '-B', '-c', '''
-import sys
+PACK_PATHS = {'volume.bin', 'record.json'}
+
+
+def export_volume():
+    # Upstream validates the temporary identity, payload and seed, and clears its clusters.
+    stage('seedless volume', 1, 'tools/env/bin/python3', '-I', '-B', '-c', '''
+import json, runpy
 from pathlib import Path
-sys.path.insert(0, str(Path('device/installer/tablet').resolve()))
-from seed import for_size
-for gib in range(24, 481, 4):
-    if for_size(Path(sys.argv[1]), gib)[1] != gib * 2**30:
-        raise SystemExit(1)
-''', folder / 'seed')
-    print('Validated: 8GB/128GB Mac pack, 3 windows, 115 templates.')
-
-
-PACK_FILES = {'front.bin', 'manifest.bin', 'page.bin', 'payload.zst', 'tail.dtb'}
-PACK_PATHS = PACK_FILES | {'pack.json', 'seed/seed.dbr', 'seed/sizes.bin', 'seed/sizes.json'}
+m = runpy.run_path('device/scripts/make-installer-pack.py')
+info, volume, _ = m['build_of'](Path('pack/base'), Path('pack/seed'))
+p = m['payload']
+f = p.Fat(volume)
+args = info['kernel_args'].split()
+if (f.read(p.SEED) or p.number_of(f.read(p.TREE)) != 2 or len(volume) != 256 * 2**20 or
+    'gpu-turnip=1' not in args or [a for a in args if a.startswith('touch-fw=')] != ['touch-fw=1'] or
+    not info['gpu_addon_sha256'] or not info['trust_cache_sha256']):
+    raise SystemExit('Unexpected 8GB payload')
+info['seedless_sha256'] = m['sha'](volume)
+out = Path('export')
+out.mkdir()
+(out / 'volume.bin').write_bytes(volume)
+(out / 'record.json').write_text(json.dumps(info))
+''')
 
 
 def seal(folder, target, age, recipient, names):
     require(folder.resolve() == folder.absolute() and not folder.is_symlink(), 'Unsafe source path')
     entries = {p.relative_to(folder).as_posix(): p for p in folder.rglob('*')}
-    directories = {'seed'} if names == PACK_PATHS else set()
-    require(set(entries) == names | directories, 'Unexpected export layout')
-    for name, path in entries.items():
-        require(not path.is_symlink() and (path.is_dir() if name in directories else
-                path.is_file() and path.stat().st_nlink == 1 and path.stat().st_size > 0), 'Unsafe export entry')
-    require(sum(entries[n].stat().st_size for n in names) < 512 * 2**20, 'Export too large')
-    if names == PACK_PATHS:
-        require(set(json.loads(entries['pack.json'].read_bytes())['files']) == PACK_FILES, 'Unexpected pack hashes')
-    else:
-        about = json.loads(entries['base.json'].read_bytes())
-        image = entries['base.img']
-        require(about['version'] == VERSION and about['size'] == image.stat().st_size and
-                about['sha256'] == file_hash(image), 'Invalid Linux base')
+    require(set(entries) == names == PACK_PATHS, 'Unexpected export layout')
+    for path in entries.values():
+        require(not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1, 'Unsafe entry')
+    volume, record = entries['volume.bin'], entries['record.json']
+    require(volume.stat().st_size == 256 * 2**20 and 0 < record.stat().st_size < 16384 and
+            json.loads(record.read_bytes())['seedless_sha256'] == file_hash(volume), 'Invalid payload')
     with tempfile.TemporaryFile() as spool:
         with zipfile.ZipFile(spool, 'w') as archive:
             for name in sorted(names):
@@ -299,6 +293,9 @@ def build(parent, recipient):
     stage('fetch', 1, 'git', '-C', 'device', 'fetch', '--depth=1', '--no-tags', SOURCE, DEVICE)
     stage('checkout', 1, 'git', '-C', 'device', 'checkout', '-q', '--detach', 'FETCH_HEAD')
     revision('device', DEVICE)
+    patch = parent / 'interaction-build.patch'
+    require(file_hash(patch) == PATCH, 'Wrong source patch')
+    stage('interaction sources', 0, 'git', '-C', 'device', 'apply', '--index', '--whitespace=error', patch)
     scripts = Path('device/scripts')
     driver = scripts / 'build-ci.sh'
     driver.write_text(adapt((scripts / 'build-mac.sh').read_text()))
@@ -329,7 +326,6 @@ def build(parent, recipient):
     stage('driver verification', 0, 'codesign', '--verify', '--strict', work / 'TurnipMetal.bundle')
     stage('images', 30, *command, 'images')
     stage('prepare tables', 13.50, *command, 'prepare_ci')
-    stage('root image', 16.40, *command, 'system')
     cli = Path('UniXNU/scripts/unixnu/cli.py')
     cli.write_text(instrument(cli.read_text(), CORE_STEPS, python=True))
     driver.write_text(instrument(driver.read_text(), PACK_STEPS))
@@ -344,16 +340,12 @@ if not (board['firmware']['defines']['LIUQIN_RAM_GB'] == '8' and
         board['payload']['adt']['owned_memory_size'] == '0x100000000'):
     raise SystemExit(1)
 ''')
-    folder = Path('pack') / VERSION
-    verify_pack(folder)
-    if recipient:
-        seal(folder, parent / 'sealed.age', parent / 'age/age', recipient, PACK_PATHS)
+    export_volume()
+    seal(Path('export'), parent / 'sealed.age', parent / 'age/age', recipient, PACK_PATHS)
 
 
 if __name__ == '__main__' and sys.argv[1:] == ['pins']:
     print(DEVICE, VERSION)
-elif __name__ == '__main__' and sys.argv[1:2] == ['linux']:
-    seal(Path('linux-base'), Path('sealed.age'), Path('age/age'), sys.argv[2], {'base.img', 'base.json'})
 elif __name__ == '__main__':
     require(platform.system() == 'Darwin' and platform.machine() == 'arm64' and
             os.environ.get('GITHUB_ACTIONS') == 'true' and

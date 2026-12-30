@@ -1,0 +1,1911 @@
+diff --git a/drivers/LiuqinAdreno/PongAdrenoPlatform.cpp b/drivers/LiuqinAdreno/PongAdrenoPlatform.cpp
+index bcb0f8912e316785fbb7a3edbbc83c6bfa054bbf..951a4d19b69dd0698b7e6031e6e008b08a067def 100644
+--- a/drivers/LiuqinAdreno/PongAdrenoPlatform.cpp
++++ b/drivers/LiuqinAdreno/PongAdrenoPlatform.cpp
+@@ -18,7 +18,7 @@
+ #include "PongAdrenoRegisters.h"
+ #include "PongAdrenoCp.h"
+ #include "GpuLevelPolicy.h"
+-#include "../../package/HeatLimit.h"
++#include "../../package/InteractionInput.h"
+ 
+ extern "C" const uint8_t PongAdrenoGmuFirmware[];
+ extern "C" const size_t PongAdrenoGmuFirmwareBytes;
+@@ -29,10 +29,7 @@ volatile uint32_t native_liuqin_gpu_stats[8];
+ char native_liuqin_gpu_phase[64];
+ char native_liuqin_gpu_log[2048];
+ extern volatile uint32_t native_gpu_dcvs[15];
+-extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+-extern volatile uint32_t native_keyboard_input_count __attribute__((weak_import)); // LiuqinKeyboard.cpp
+-extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import)); // ThermalProbe.cpp
+-extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
++int liuqin_interaction_gpu_busy(void);
+ }
+ 
+ namespace {
+@@ -650,12 +647,7 @@ static uint64_t gmu_busy_ticks()
+     return (uint64_t(hi2) << 32) | lo;
+ }
+ 
+-// Touches on the screen and input from the keyboard cover.
+-static uint32_t user_inputs()
+-{
+-    return ((&native_hid_input_events != nullptr) ? native_hid_input_events[6] : 0) +
+-           ((&native_keyboard_input_count != nullptr) ? native_keyboard_input_count : 0);
+-}
++static int interaction_gpu_busy;
+ 
+ static void gpu_dcvs_loop(void *, wait_result_t)
+ {
+@@ -671,12 +663,10 @@ static void gpu_dcvs_loop(void *, wait_result_t)
+     if (floor < 1) floor = 1;
+     if (floor > PongAdrenoPowerLevelCount) floor = PongAdrenoPowerLevelCount;
+ 
+-    // After user input the level stays at LQ_GPU_INPUT_MHZ or above for this long, so that a scroll or an app launch does not start
+-    // from the floor. Not at the top: typing or moving the pointer would hold 900 MHz the whole time.
++    // Base duration for the interaction policy. Zero disables the input floor.
+     unsigned boost_ms = 800;
+     PE_parse_boot_argn("gpu-dcvs-boost-ms", &boost_ms, sizeof(boost_ms));
+-    uint64_t boost_abs = 0, wake_abs = 0;
+-    nanoseconds_to_absolutetime(uint64_t(boost_ms) * 1000000ull, &boost_abs);
++    uint64_t wake_abs = 0;
+     nanoseconds_to_absolutetime(50000000ull, &wake_abs);
+ 
+     uint32_t mhz[PongAdrenoPowerLevelCount + 1] = {}; // by level, 1 the lowest
+@@ -689,9 +679,10 @@ static void gpu_dcvs_loop(void *, wait_result_t)
+ 
+     uint64_t last_busy = gmu_busy_ticks();
+     uint64_t last_t = mach_absolute_time();
+-    uint64_t idle_since = last_t, touch_end = 0, wake_end = 0;
++    uint64_t idle_since = last_t, wake_end = 0;
+     uint64_t win_busy = 0, win_ns = 0, win_mhz = 0;
+-    uint32_t touches = user_inputs();
++    liuqin_boost::History interaction(liuqin_boost::inputs());
++    liuqin_boost::GpuPressure pressure;
+     bool idle = false;
+ 
+     for (;;) {
+@@ -710,9 +701,12 @@ static void gpu_dcvs_loop(void *, wait_result_t)
+         win_ns += ns;
+         win_mhz += ns * mhz[cur];
+ 
+-        const bool screen_off = (&native_backlight_stats != nullptr) &&
+-                                (native_backlight_stats[0] >= 3) &&
+-                                (native_backlight_stats[2] == 0);
++        const bool screen_off = liuqin_boost::screenOff();
++        const unsigned mode = liuqin_boost::currentMode();
++        const bool loaded = busy_ns * 10 >= ns * 7;
++        const auto vote = interaction.sampleNs(ns, liuqin_boost::inputs(), mode, loaded, screen_off, boost_ms);
++        if (vote.started) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
++        __atomic_store_n(&interaction_gpu_busy, int(pressure.sample(vote.active, loaded, ns)), __ATOMIC_RELAXED);
+         const uint32_t cur_mhz = mhz[cur];
+         const bool active = (busy_ns * 100ull >= ns) ||
+                             (rd(windows[PongGpuCore], 0x2018u) != rd(windows[PongGpuCore], 0x201cu));
+@@ -720,7 +714,7 @@ static void gpu_dcvs_loop(void *, wait_result_t)
+         unsigned want = cur;
+         if (screen_off) {
+             // Drop to absolute lowest OPP (220 MHz, bus 5) immediately while display is off.
+-            want = 1;
++            wake_end = 0;
+             idle = true;
+             load = {};
+         } else {
+@@ -741,21 +735,15 @@ static void gpu_dcvs_loop(void *, wait_result_t)
+                 wake_end = t + wake_abs;
+                 native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
+             }
+-            if (boost_abs && user_inputs() != touches) {
+-                touches = user_inputs();
+-                if (t >= touch_end) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
+-                touch_end = t + boost_abs;
++            if (!vote.active && t < wake_end) {
++                const unsigned least = cur_mhz * 2u > 580u ? cur_mhz * 2u : 580u;
++                const unsigned wake = lq_gpu_level_for(mhz, PongAdrenoPowerLevelCount, least);
++                if (want < wake) want = wake;
+             }
+-            uint64_t least = 0;
+-            if (t < touch_end) least = LQ_GPU_INPUT_MHZ;
+-            else if (t < wake_end) least = cur_mhz * 2u > 580u ? cur_mhz * 2u : 580u;
+-            const unsigned least_level = lq_gpu_level_for(mhz, PongAdrenoPowerLevelCount, least);
+-            if (want < least_level) want = least_level;
+             if (want < floor) want = floor;
+-            const unsigned top = &native_heat_limit_pm ? heat_limit_top(mhz, 1, PongAdrenoPowerLevelCount, native_heat_limit_pm[3])
+-                                                       : PongAdrenoPowerLevelCount;
+-            if (want > top) want = top;
+         }
++        want = liuqin_boost::level(vote, mhz, PongAdrenoPowerLevelCount, 3, want, mode,
++                                   liuqin_boost::heatLimit(3), screen_off).want;
+ 
+         if (want != cur) {
+             const unsigned bus = PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - want].bus;
+@@ -797,6 +785,11 @@ static void worker(void *parameter, wait_result_t result)
+ }
+ } // namespace
+ 
++extern "C" int liuqin_interaction_gpu_busy(void)
++{
++    return __atomic_load_n(&interaction_gpu_busy, __ATOMIC_RELAXED);
++}
++
+ extern "C" void liuqin_adreno_start_optional(void)
+ {
+     unsigned requested = 0;
+diff --git a/package/CpuFreqProbe.cpp b/package/CpuFreqProbe.cpp
+index efe12fc1c0ed75582a34725c6bfedafc2d66e7ae..7a9f0ad0a9167b8247444d3dc1142794f7343a47 100644
+--- a/package/CpuFreqProbe.cpp
++++ b/package/CpuFreqProbe.cpp
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// Default-off CPU frequency control for the SM8550 EPSS frequency domains and the EPSS L3. `cpufreq=<n>`:
++// CPU frequency control for the SM8475 EPSS frequency domains and the EPSS L3. `cpufreq=<n>`:
+ //   1  read-only: report each domain's enable bit, current/requested level and its highest LUT entry
+ //   2  additionally request that highest non-turbo level in domain 0 (the boot CPU's cluster)
+ //   3  the same in every domain once it reads enabled, and the highest L3 level
+@@ -19,17 +19,16 @@
+ // over recount), a domain's the share of its busiest CPU. The domain gets the lowest LUT level at or above 1.25 x busy x its current
+ // frequency (schedutil's margin), the highest allowed level once a CPU is 90 % busy (a hispeed jump); it goes up at once and down only
+ // after 4 windows in a row that asked for less. Levels stay between `cpufreq-min=<MHz>` (default 0) and mode 3's highest
+-// non-turbo level (or the cap). The XNU CPU numbers follow the DTS cpu order: cpus 0-2 are the A510 cores (domain 0, the E cluster),
+-// cpus 3-6 the A715/A710 cores (domain 1), cpu 7 the X3 (domain 2).
+-// Touch boost: when the touch report count moves, the P domains (1, 2) hold their highest allowed level until
+-// `cpufreq-boost-ms=<ms>` (default 1000, 0 = off) after the last report, so an app launch or a scroll starts at full speed
+-// instead of ramping by 1.25x per window. Outside a boost the P domains stop at the lowest level at or above half their highest
++// non-turbo level (or the cap). On liuqin CPUs 0-3 are the A510 cores, 4-6 the A710 cores and 7 the X2.
++// InteractionBoost.h sets a floor for the P domains (1, 2) on touch, keyboard and external input. `cpufreq-boost-ms=<ms>`
++// (default 1000, 0 = off) sets the full performance window. Shorter windows and lower floors apply in the other modes.
++// Outside a boost the P domains stop at the lowest level at or above half their highest
+ // one, and go lower only after 12 windows in a row under 10 % busy.
+ // Frame floor: GPU submits (NativeAdreno's submit count) in 2 of the last 4 windows keep every domain at or above
+ // `cpufreq-frame-pct=<n>` (default 60) % of its highest level for `cpufreq-frame-ms=<ms>` (default 300, 0 = off), the E
+ // domain included: the render server also runs on the A510 cores (i566 profile: 23 % of backboardd's samples on cpus 0-2) and they
+ // sat at 307 MHz. i565 held the P domains at the top during frames and counted a domain's busy share as the sum of its CPUs: d1 then
+-// never left 2803 MHz (99 % busy), so both are gone; a touch still holds the P domains at the top.
++// never left 2803 MHz (99 % busy), so both are gone. Thermal and power ceilings apply after all floors.
+ // Throttle count: in a window where a domain's busiest CPU was at least half busy, its domain state (the frequency the hardware
+ // runs, which also drops while the whole cluster idles) under 80 % of the vote counts as a throttled window, with the lowest seen.
+ // Ramp count: over the last 10 s, per domain, the windows whose busiest CPU was at least 90 % busy (such a cluster is rarely all
+@@ -44,9 +43,7 @@
+ #include <pexpert/pexpert.h>
+ #include <kern/thread.h>
+ #include <mach/mach_time.h>
+-#include "HeatLimit.h"
+-
+-extern "C" volatile int32_t native_backlight_stats[8] __attribute__((weak_import));
++#include "InteractionInput.h"
+ 
+ extern "C" {
+ char native_cpufreq_row[120];
+@@ -56,7 +53,7 @@ volatile uint32_t native_cpufreq_gov[9];
+ // Mode 4, per domain the sum of MHz x ns since the governor started, the ns it covers, and the highest level in MHz (LiuqinStatus.cpp)
+ volatile uint64_t native_cpufreq_sum[3], native_cpufreq_sum_ns;
+ volatile uint32_t native_cpufreq_max[3];
+-// Mode 4: touch boosts started since boot
++// Mode 4: interaction boosts started since boot
+ volatile uint32_t native_cpufreq_boosts;
+ // Mode 4: frame floors started, 16 ms windows spent in one
+ volatile uint32_t native_cpufreq_frame[2];
+@@ -72,9 +69,8 @@ struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], bus
+ struct native_cpufreq_rec *native_cpufreq_ring;
+ volatile uint32_t native_cpufreq_count;
+ extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+-extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+-extern volatile uint32_t native_keyboard_input_count __attribute__((weak_import));   // LiuqinKeyboard.cpp
+-extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));   // ThermalProbe.cpp
++int liuqin_interaction_pressure(void);
++int liuqin_interaction_gpu_busy(void) __attribute__((weak_import));
+ uint64_t sheng_cpu_idle_mach(int cpu);
+ void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));   // WifiAwdl.cpp
+ void liuqin_memory_speed(uint32_t busyPm, int touched, int screenOff, uint64_t ns);   // MemorySpeed.cpp
+@@ -230,19 +226,15 @@ void setLevel(unsigned d, unsigned at) {
+     w.votedKHz = gLevels[d].khz[at];
+ }
+ 
+-// Touches on the screen and input from the keyboard cover.
+-uint32_t userInputs() {
+-    return (&native_hid_input_events ? native_hid_input_events[6] : 0) + (&native_keyboard_input_count ? native_keyboard_input_count : 0);
+-}
++int interactionPressure;
+ 
+ void governorThread(void *, wait_result_t) {
+     uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
+     for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
+     unsigned cur[3] = {}, down[3] = {}, quiet[3] = {};
+     bool ready[3] = {};
+-    uint64_t boostAbs = 0, boostEnd = 0;
+-    nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
+-    uint32_t touches = userInputs();
++    liuqin_boost::History interaction(liuqin_boost::inputs());
++    liuqin_boost::RecentPressure pressure;
+     uint64_t frameAbs = 0, frameEnd = 0;
+     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
+     uint32_t submits = &native_adreno_method_stats ? native_adreno_method_stats[5][0] : 0, recent = 0;
+@@ -252,21 +244,19 @@ void governorThread(void *, wait_result_t) {
+     uint64_t fullVote[3] = {}, fullState[3] = {};   // sums of MHz over the windows counted in full
+     bool wasOff = false;
+     for (;;) {
+-        const bool screenOff = (&native_backlight_stats && native_backlight_stats[0] >= 4 && native_backlight_stats[2] == 0);
++        IOSleep(wasOff ? 64 : 16);
++        const bool screenOff = liuqin_boost::screenOff();
+         if (screenOff != wasOff) {
+             wasOff = screenOff;
+             if (sheng_wifi_awdl_panel_power) sheng_wifi_awdl_panel_power(!screenOff);
+         }
+-        IOSleep(screenOff ? 64 : 16);
+         const uint64_t t = mach_absolute_time(), dt = t - lastT;
+         lastT = t;
+         if (!dt) continue;
+-        if (!screenOff && boostAbs && userInputs() != touches) {
+-            touches = userInputs();
+-            if (t >= boostEnd) native_cpufreq_boosts = native_cpufreq_boosts + 1;
+-            boostEnd = t + boostAbs;
+-        }
+-        if (!screenOff && frameAbs && &native_adreno_method_stats) {
++        if (screenOff) {
++            frameEnd = recent = 0;
++            if (&native_adreno_method_stats) submits = native_adreno_method_stats[5][0];
++        } else if (frameAbs && &native_adreno_method_stats) {
+             const uint32_t now = native_adreno_method_stats[5][0];
+             recent = ((recent << 1) | (now != submits)) & 15;
+             submits = now;
+@@ -277,7 +267,6 @@ void governorThread(void *, wait_result_t) {
+         }
+         const bool framing = !screenOff && (t < frameEnd);
+         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
+-        const bool boost = !screenOff && (t < boostEnd);
+         uint64_t busy[3] = {};   // per mille of the busiest CPU
+         uint32_t busyAll = 0;    // of all of them together
+         for (unsigned c = 0; c < kCpus; ++c) {
+@@ -291,6 +280,14 @@ void governorThread(void *, wait_result_t) {
+         uint64_t ns = 0;
+         absolutetime_to_nanoseconds(dt, &ns);
+         winNs += ns;
++        const unsigned mode = liuqin_boost::currentMode();
++        const bool loaded = busyAll >= 3000 || busy[1] >= 800 || busy[2] >= 800;
++        const auto vote = interaction.sampleNs(ns, liuqin_boost::inputs(), mode, loaded, screenOff, gBoostMs);
++        const bool boost = vote.active;
++        if (vote.started) native_cpufreq_boosts = native_cpufreq_boosts + 1;
++        const bool gpuBusy = liuqin_interaction_gpu_busy && liuqin_interaction_gpu_busy();
++        const bool relieve = pressure.sample(vote.pressure, gpuBusy, screenOff || mode == liuqin_boost::SystemSaver, ns);
++        __atomic_store_n(&interactionPressure, int(relieve), __ATOMIC_RELAXED);
+         liuqin_memory_speed(busyAll, boost, screenOff, ns);
+         native_cpufreq_rec rec = {};
+         rec.abs = t;
+@@ -300,12 +297,12 @@ void governorThread(void *, wait_result_t) {
+             Window &w = gDomain[d];
+             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) continue;
+             Levels &l = gLevels[d];
+-            if (!ready[d]) {
++            const bool first = !ready[d];
++            if (first) {
+                 buildLevels(d);
+                 if (!l.count) continue;
+                 w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+-                cur[d] = l.count - 1;
+-                setLevel(d, cur[d]);
++                cur[d] = 0; // First write also goes through the thermal and power ceilings.
+                 native_cpufreq_max[d] = l.khz[l.count - 1] / 1000;
+                 ready[d] = true;
+             }
+@@ -315,7 +312,7 @@ void governorThread(void *, wait_result_t) {
+                 want = 0;
+                 while (want + 1 < l.count && l.khz[want] < need) ++want;
+             }
+-            if (busy[d] >= 500 && cur[d] < l.count) {
++            if (!first && busy[d] >= 500 && cur[d] < l.count) {
+                 const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
+                 volatile uint32_t *th = &native_cpufreq_throttle[d * 3];
+                 th[0] = th[0] + 1;
+@@ -333,20 +330,13 @@ void governorThread(void *, wait_result_t) {
+             if (framing)
+                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * gFramePct) ++want;
+             if (d > 0) {
+-                quiet[d] = busy[d] < 100 ? quiet[d] + 1 : 0;
+-                if (screenOff) {
+-                    const unsigned cap = l.count > 3 ? l.count / 3 : 0;
+-                    if (want > cap) want = cap;
+-                } else if (boost) want = l.count - 1;
+-                else if (quiet[d] < 12)
++                quiet[d] = screenOff ? 12 : busy[d] < 100 ? quiet[d] + 1 : 0;
++                if (quiet[d] < 12)
+                     while (want + 1 < l.count && l.khz[want] * 2 < l.khz[l.count - 1]) ++want;
+             }
+-            if (&native_heat_limit_pm) {
+-                const unsigned top = heat_limit_top(l.khz, 0, l.count - 1, native_heat_limit_pm[d]);
+-                if (want > top) want = top;
+-                if (cur[d] > top) down[d] = 4;   // at once
+-            }
+-            if (want > cur[d]) {
++            const auto limit = liuqin_boost::level(vote, l.khz, l.count - 1, d, want, mode, liuqin_boost::heatLimit(d), screenOff);
++            want = limit.want;
++            if (first || want > cur[d] || cur[d] > limit.top) {
+                 cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];
+             } else if (want < cur[d]) {
+                 if (++down[d] >= 4) {cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];}
+@@ -383,6 +373,10 @@ void governorThread(void *, wait_result_t) {
+ }
+ }
+ 
++extern "C" int liuqin_interaction_pressure(void) {
++    return __atomic_load_n(&interactionPressure, __ATOMIC_RELAXED);
++}
++
+ extern "C" void sheng_cpufreq_poll(void) {
+     if (!gMode || !gLock) return;
+     IOLockLock(gLock);
+diff --git a/package/DisplayTimingProbe.cpp b/package/DisplayTimingProbe.cpp
+index 71596e48a957dfe6aadcf7af6eb32e117c25a5c9..b5c1c2a30a544a67e25c4deefaeeeb1df901eb6c 100644
+--- a/package/DisplayTimingProbe.cpp
++++ b/package/DisplayTimingProbe.cpp
+@@ -32,7 +32,7 @@ extern "C" {volatile uint32_t native_dpu_more[40];}
+ namespace {
+ constexpr uint64_t kMdp = 0xae01000, kMdpBytes = 0x8f000;
+ constexpr uint32_t kIntf[2] = {0x35000, 0x36000};
+-constexpr uint32_t kTimingEnable = 0x6c, kConfig = 0x04, kCountEnable = 0xa8, kFrameCount = 0xac, kLineCount = 0xb0,
++constexpr uint32_t kConfig = 0x04, kCountEnable = 0xa8, kFrameCount = 0xac, kLineCount = 0xb0,
+                    kVsyncPeriod = 0x0c, kStatus = 0x26c, kHsyncControl = 0x08;
+ constexpr uint32_t kPipes[10] = {0x4000, 0x6000, 0x8000, 0xa000, 0x24000, 0x26000, 0x28000, 0x2a000, 0x2c000, 0x2e000};
+ constexpr uint32_t kSrcSize = 0x00, kSrc0 = 0x14, kStride0 = 0x24, kFormat = 0x30;
+@@ -115,8 +115,11 @@ void dpuThread(void *, wait_result_t) {
+     for (unsigned i = 0; i < 2; ++i) {
+         const uint32_t b = kIntf[i];
+         volatile uint32_t *s = &native_dpu_stats[2 + 8 * i];
+-        s[0] = rd(b + kTimingEnable); s[1] = rd(b + kConfig); s[2] = rd(b + kCountEnable); s[3] = rd(b + kFrameCount);
+-        s[5] = rd(b + kLineCount); s[6] = rd(b + kVsyncPeriod); s[7] = rd(b + kStatus);
++        // Linux dpu_hw_intf_get_status uses INTF_STATUS bit 0 on DPU 8.1.
++        // Reuse this read for the timing field. 0x6c is not INTF_TIMING_ENGINE_EN.
++        s[7] = rd(b + kStatus); s[0] = s[7] & 1;
++        s[1] = rd(b + kConfig); s[2] = rd(b + kCountEnable); s[3] = rd(b + kFrameCount);
++        s[5] = rd(b + kLineCount); s[6] = rd(b + kVsyncPeriod);
+     }
+     native_dpu_stats[0] = 2;
+     const uint64_t began = mach_absolute_time();
+@@ -134,6 +137,9 @@ void dpuThread(void *, wait_result_t) {
+         IOLog("sheng-dpu: interface 1 counted %u frames in %u us (%u.%03u Hz), frame period %u us (%u.%03u Hz), hsync %#x vsync period %u, "
+               "timing %u counters %u\n", frames, us, counted / 1000, counted % 1000, period, timed / 1000, timed % 1000, native_dpu_more[37],
+               native_dpu_stats[8], native_dpu_stats[2], native_dpu_stats[4]);
++        IOLog("sheng-dpu: interface 2 delta %u frames in %u us, hsync %#x vsync period %u, status %#x/%#x\n",
++              native_dpu_stats[14] - native_dpu_stats[13], us, native_dpu_more[38], native_dpu_stats[16],
++              native_dpu_stats[9], native_dpu_stats[17]);
+     }
+     IOLog("sheng-dpu: reading the pipes and controls\n");
+     if (gLevel >= 2) IOSleep(300);
+diff --git a/package/InteractionBoost.h b/package/InteractionBoost.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2827cd82c06e7f849216a95964a9d5c6e2cbaf02
+--- /dev/null
++++ b/package/InteractionBoost.h
+@@ -0,0 +1,94 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef LIUQIN_INTERACTION_BOOST_H
++#define LIUQIN_INTERACTION_BOOST_H
++
++#include "HeatLimit.h"
++
++namespace liuqin_boost {
++// Effective values returned by liuqin_interaction_mode().
++enum Mode { Automatic = 0, Performance = 1, Balanced = 2, Saver = 3, SystemSaver = 4 };
++
++struct Vote {
++    bool active, started, pressure;
++    unsigned cpuFloorPm, gpuFloorMHz;
++};
++
++// One history per governor. A counter change, including wrap, is one input sample.
++class History {
++    uint32_t previous;
++    uint64_t ageNs = 0;
++    unsigned durationMs = 0;
++    bool intensive = false;
++public:
++    explicit History(uint32_t initial) : previous(initial) {}
++
++    Vote sampleNs(uint64_t elapsedNs, uint32_t count, unsigned mode, bool busy, bool off, unsigned baseMs) {
++        const bool input = count != previous;
++        previous = count;
++        ageNs += elapsedNs;
++        const bool continuing = ageNs < uint64_t(durationMs) * 1000000;
++        durationMs = 0;
++        if (off || mode == SystemSaver || (!input && !continuing)) return {};
++        // A burst or work arriving just after a tap can lengthen the boost. Only user input resets the clock.
++        if (input) {
++            intensive = continuing && ageNs <= 160000000;
++            ageNs = 0;
++        }
++        intensive = intensive || busy;
++        struct Profile { unsigned tenths, cpuPm, gpuMHz; };
++        const Profile profile = mode == Performance ? Profile{10, 1000, 815} :
++                                mode == Balanced ? Profile{5, 800, 710} :
++                                mode == Saver ? Profile{2, 550, 439} :
++                                intensive ? Profile{8, 1000, 815} : Profile{3, 700, 645};
++        durationMs = static_cast<unsigned>(uint64_t(baseMs) * profile.tenths / 10);
++        if (ageNs >= uint64_t(durationMs) * 1000000) return {};
++        return {true, !continuing, busy, profile.cpuPm, profile.gpuMHz};
++    }
++};
++
++// Bridge the governor's short samples to LoginFirst's half-second check.
++class RecentPressure {
++    uint64_t remainingNs = 0;
++public:
++    bool sample(bool cpuBusy, bool gpuBusy, bool suspended, uint64_t elapsedNs) {
++        if (suspended) remainingNs = 0;
++        else if (cpuBusy || gpuBusy) remainingNs = 500000000;
++        else remainingNs = remainingNs > elapsedNs ? remainingNs - elapsedNs : 0;
++        return remainingNs != 0;
++    }
++};
++
++class GpuPressure {
++    uint64_t streakNs = 0;
++public:
++    bool sample(bool interacting, bool busy, uint64_t elapsedNs) {
++        constexpr uint64_t sustainedNs = 48000000;
++        if (!interacting || !busy) streakNs = 0;
++        else if (streakNs < sustainedNs) streakNs += elapsedNs;
++        return streakNs >= sustainedNs;
++    }
++};
++
++// CPU domains 0..2 have a zero-based LUT in kHz. Part 3 has a one-based LUT in MHz.
++// Return the ceiling separately so that a CPU already above it bypasses the normal down delay.
++struct Level { unsigned want, top; };
++
++inline Level level(const Vote &vote, const uint32_t *freq, unsigned last, unsigned part,
++                   unsigned want, unsigned mode, unsigned heatPm, bool off) {
++    const bool gpu = part == 3;
++    unsigned capPm = HEAT_FULL;
++    if (mode == SystemSaver) capPm = heat_limit_saver(part);
++    else if (mode == Saver && part) capPm = gpu ? 650 : part == 1 ? 800 : 750;
++    if (heatPm < capPm) capPm = heatPm;
++    unsigned top = heat_limit_top(freq, gpu ? 1 : 0, last, capPm);
++    if (off && part) {
++        const unsigned sleepTop = gpu ? 1 : last < 3 ? 0 : (last + 1) / 3;
++        if (sleepTop < top) top = sleepTop;
++    } else if (part && vote.active && mode != SystemSaver) {
++        const uint64_t floor = gpu ? vote.gpuFloorMHz : (uint64_t(freq[last]) * vote.cpuFloorPm + 999) / 1000;
++        while (want < top && freq[want] < floor) ++want;
++    }
++    return {want < top ? want : top, top};
++}
++} // namespace liuqin_boost
++#endif
+diff --git a/package/InteractionControl.h b/package/InteractionControl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a04ec14077870abd805fa01e0efbbd25e986a5a0
+--- /dev/null
++++ b/package/InteractionControl.h
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <stdint.h>
++
++// Only 0..3 are selectable. The power bridge owns the system override.
++static inline int lq_mode_valid(uint64_t mode) { return mode <= 3; }
++static inline unsigned lq_effective(unsigned selected, unsigned power, int limited) {
++    return limited ? 5 : power == 1 ? 4 : selected;
++}
++
++// Count only one synchronous HID completion per fresh panel interrupt.
++enum lq_sample { LQ_SKIP = 7, LQ_FAILED, LQ_OK };
++static inline enum lq_sample lq_touch_sample(int fresh, uint32_t before, uint32_t after, int result) {
++    if (!fresh || after - before != 1u) return LQ_SKIP;
++    return result ? LQ_FAILED : LQ_OK;
++}
++static inline unsigned lq_touch_bucket(uint64_t ns) {
++    unsigned bucket = 0;
++    while (bucket < 6 && ns > (500000ull << bucket)) ++bucket;
++    return bucket;
++}
++
++// Only the caller holding the display command lock may enter. All times are in
++// the same monotonic units. Keep the old rate until rollback actually succeeds.
++struct lq_refresh {
++    unsigned pending, previous;
++    uint64_t deadline;
++};
++enum lq_command { LQ_TRIAL, LQ_CONFIRM, LQ_CANCEL, LQ_TIMEOUT };
++static inline int lq_rate(uint64_t hz) { return hz == 60 || hz == 120; }
++static inline int lq_refresh_request(struct lq_refresh *r, unsigned current, enum lq_command cmd,
++                                     uint64_t value, uint64_t now, uint64_t duration, int (*apply)(unsigned)) {
++    if (!apply) return 0;
++    if (r->pending) {
++        const int cancel = cmd == LQ_CANCEL && value == 1;
++        if (now >= r->deadline || cancel) {
++            if (apply(r->previous)) return 0;
++            r->pending = 0;
++            return cancel || cmd == LQ_TIMEOUT;
++        }
++        if (cmd != LQ_CONFIRM || value != r->pending || current != r->pending) return 0;
++        r->pending = 0;
++        return 1;
++    }
++    if (!lq_rate(value) || !lq_rate(current)) return 0;
++    if (cmd != LQ_TRIAL || value == current || !duration || now + duration < now) return 0;
++    if (apply((unsigned)value)) return 0;
++    r->previous = current;
++    r->deadline = now + duration;
++    r->pending = (unsigned)value;
++    return 1;
++}
+diff --git a/package/InteractionInput.h b/package/InteractionInput.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe234c72b64870b77803013e789c11639eee2aaf
+--- /dev/null
++++ b/package/InteractionInput.h
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#ifndef LIUQIN_INTERACTION_INPUT_H
++#define LIUQIN_INTERACTION_INPUT_H
++
++#include "InteractionBoost.h"
++
++extern "C" {
++extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
++extern volatile uint32_t native_keyboard_input_count __attribute__((weak_import));
++extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
++extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));
++unsigned liuqin_interaction_mode(void) __attribute__((weak_import));
++unsigned liuqin_external_input_count(void) __attribute__((weak_import));
++}
++
++namespace liuqin_boost {
++inline uint32_t inputs() {
++    return (&native_hid_input_events ? native_hid_input_events[6] : 0) +
++           (&native_keyboard_input_count ? native_keyboard_input_count : 0) +
++           (liuqin_external_input_count ? liuqin_external_input_count() : 0);
++}
++inline unsigned currentMode() {
++    return liuqin_interaction_mode ? liuqin_interaction_mode() : unsigned(Automatic);
++}
++inline bool screenOff() {
++    return &native_backlight_stats && native_backlight_stats[0] >= 3 && native_backlight_stats[2] == 0;
++}
++inline unsigned heatLimit(unsigned part) {
++    return &native_heat_limit_pm ? native_heat_limit_pm[part] : unsigned(HEAT_FULL);
++}
++} // namespace liuqin_boost
++#endif
+diff --git a/package/LiuqinRefresh.h b/package/LiuqinRefresh.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..16afb4faac41eaf7daccdb9f92066c55f9774985
+--- /dev/null
++++ b/package/LiuqinRefresh.h
+@@ -0,0 +1,120 @@
++// Included after NativeLegacyDisplay in the macOS GOP backend. The service's
++// work loop serializes client registration, timer events, switching and removal.
++#pragma once
++
++static IOLock *refreshLock;
++static NativeLegacyDisplay *refreshDisplay;
++static IOWorkLoop *refreshLoop;
++static unsigned committedHz;
++
++extern "C" unsigned liuqin_refresh_get(void) {
++    return __atomic_load_n(&committedHz,__ATOMIC_ACQUIRE);
++}
++
++void NativeLegacyDisplay::attachRefresh() {
++    IOWorkLoop *loop=getWorkLoop();
++    if(!primary || !vsyncTimer || !loop || gopHwVblank || (vsyncHz!=60 && vsyncHz!=120))return;
++    unsigned fixed=0,touch=~0u,direct=~0u;
++    PE_parse_boot_argn("vsync-fixed",&fixed,sizeof(fixed));
++    PE_parse_boot_argn("touch-fw",&touch,sizeof(touch));
++    PE_parse_boot_argn("dpu-scanout",&direct,sizeof(direct));
++    uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
++    if(fixed!=1 || touch || direct || !((w==2880 && h==1800) || (w==1800 && h==2880)))return;
++    IOLock *lock=__atomic_load_n(&refreshLock,__ATOMIC_ACQUIRE);
++    if(!lock) {
++        IOLock *fresh=IOLockAlloc();
++        if(!fresh)return;
++        if(__atomic_compare_exchange_n(&refreshLock,&lock,fresh,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))lock=fresh;
++        else IOLockFree(fresh);
++    }
++    IOLockLock(lock);
++    if(!refreshDisplay) {
++        retain();refreshDisplay=this;
++        loop->retain();refreshLoop=loop;
++        __atomic_store_n(&committedHz,vsyncHz,__ATOMIC_RELEASE);
++    }
++    IOLockUnlock(lock);
++}
++
++void NativeLegacyDisplay::detachRefresh() {
++    IOLock *lock=__atomic_load_n(&refreshLock,__ATOMIC_ACQUIRE);
++    if(!lock)return;
++    IOLockLock(lock);
++    IOWorkLoop *loop=refreshDisplay==this?refreshLoop:nullptr;
++    if(loop) {
++        refreshDisplay=nullptr;refreshLoop=nullptr;
++        __atomic_store_n(&committedHz,0u,__ATOMIC_RELEASE);
++    }
++    IOLockUnlock(lock);
++    if(loop) {
++        // Drain any in-flight change before stopVsync releases its timer.
++        loop->runAction([](OSObject *,void *,void *,void *,void *)->IOReturn {
++            return kIOReturnSuccess;
++        },this);
++        loop->release();release();
++    }
++}
++
++extern "C" int liuqin_refresh_set(unsigned hz) {
++    if(hz!=60 && hz!=120)return kIOReturnBadArgument;
++    IOLock *lock=__atomic_load_n(&refreshLock,__ATOMIC_ACQUIRE);
++    if(!lock)return kIOReturnNotReady;
++    IOLockLock(lock);
++    NativeLegacyDisplay *display=refreshDisplay;
++    IOWorkLoop *loop=refreshLoop;
++    if(loop){display->retain();loop->retain();}
++    IOLockUnlock(lock);
++    if(!loop)return kIOReturnNotReady;
++    auto change=[](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
++        auto *d=static_cast<NativeLegacyDisplay *>(owner);
++        IOLock *gate=__atomic_load_n(&refreshLock,__ATOMIC_ACQUIRE);
++        IOLockLock(gate);
++        const bool attached=refreshDisplay==d;
++        IOLockUnlock(gate);
++        return attached?d->changeRefresh(*static_cast<unsigned *>(arg)):kIOReturnNotReady;
++    };
++    IOReturn result=loop->runAction(change,display,&hz);
++    loop->release();display->release();
++    return result;
++}
++
++IOReturn NativeLegacyDisplay::changeRefresh(unsigned hz) {
++    if(hz==vsyncHz)return kIOReturnSuccess;
++    uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++    OSObject *timing=makeDisplayTiming(width,height,hz);
++    OSArray *timings=OSArray::withCapacity(1);
++    OSObject *colors=copyProperty("ColorElements");
++    IOReturn result=kIOReturnError;
++    OSObject *previous=copyProperty("TimingElements");
++    OSObject *mode=copyProperty("DPTimingModeId");
++    OSObject *refresh=copyProperty("IOMFBDisplayRefresh");
++    const unsigned id=kDisplayTimingID+(hz!=native_legacy_refresh_hz());
++    if(timing)ident(timing,id);
++    if(previous && timing && timings && timings->setObject(timing) && OSDynamicCast(OSArray,colors)) {
++        native_legacy_ioav_timing_colors(timing,OSDynamicCast(OSArray,colors));
++        uint64_t period=0;nanoseconds_to_absolutetime(1000000000ull/hz,&period);
++        const uint64_t next=mach_absolute_time()+period;
++        const unsigned old=__atomic_load_n(&runtimeHz,__ATOMIC_ACQUIRE);
++        __atomic_store_n(&runtimeHz,hz,__ATOMIC_RELEASE);
++        if(setProperty("TimingElements",timings) && setProperty("DPTimingModeId",id,32) &&
++           native_legacy_set_refresh_properties(this) &&
++           (!vsyncArmed || vsyncTimer->wakeAtTime(next)==kIOReturnSuccess)) {
++            vsyncInterval=period;vsyncNext=next;vsyncHz=hz;vsyncPllAnchor=0;
++            IOLock *lock=__atomic_load_n(&refreshLock,__ATOMIC_ACQUIRE);
++            IOLockLock(lock);
++            if(refreshDisplay==this)__atomic_store_n(&committedHz,hz,__ATOMIC_RELEASE);
++            IOLockUnlock(lock);
++            native_legacy_hotplug_notify(this,1);
++            messageClients(kIOMessageServicePropertyChange);
++            result=kIOReturnSuccess;
++        } else {
++            __atomic_store_n(&runtimeHz,old,__ATOMIC_RELEASE);
++            setProperty("TimingElements",previous);
++            if(mode)setProperty("DPTimingModeId",mode);else removeProperty("DPTimingModeId");
++            if(refresh)setProperty("IOMFBDisplayRefresh",refresh);else removeProperty("IOMFBDisplayRefresh");
++        }
++    }
++    OSSafeReleaseNULL(previous);OSSafeReleaseNULL(mode);OSSafeReleaseNULL(refresh);
++    OSSafeReleaseNULL(colors);OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timing);
++    return result;
++}
+diff --git a/package/LiuqinStatus.cpp b/package/LiuqinStatus.cpp
+index 923357925cccc4e2090392a49f2b0a02dea29355..2b756be8197ea1d7713b12057d43b8736d294983 100644
+--- a/package/LiuqinStatus.cpp
++++ b/package/LiuqinStatus.cpp
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // The tablet's own readings for a status display (MiPadTools in the menu bar, status/profile.json5), which macOS has no interface
+-// for on this board: an IOService without hardware of its own. Nothing here runs on a timer: a read of a property brings all of them
+-// up to date first, at most twice a second, so that it costs nothing while nobody looks.
++// for on this board. Readings are sampled on demand, at most twice a second. A one-shot timer guards display trials
++// independently of the menu process.
+ //
+ // Properties:
+ //   cpu<i>-mhz, cpu<i>-max-mhz       the clock of cluster i (0 the four small cores, 1 the three middle ones, 2 the big one): the mean
+@@ -9,7 +9,8 @@
+ //   cpu-temp-mc, gpu-temp-mc         the hottest sensor of the processor and of the GPU, in thousandths of a degree (ThermalProbe.cpp)
+ //   cpu-limit-pct                    how much of its highest clock the hottest cluster may use (HeatLimit.h), 100 while nothing is hot
+ //   gpu-mhz, gpu-max-mhz             the GPU's clock, the mean of the last two seconds, and its highest (PongAdrenoPlatform.cpp)
+-//   refresh-hz                       the panel's refresh rate (boot argument vsync)
++//   refresh-hz                       desktop timing in Hz, not a count of unique displayed frames
++//   interaction-mode/effective       user selection and the active override (InteractionControl.h)
+ //   pending-next                     "fastboot" or "update" while the next restart goes there
+ // Settable by root and by the user at the screen:
+ //   request-next = "fastboot"        the next restart goes to fastboot: the reboot reason in the power chip (BootReset.c), the same cell
+@@ -20,6 +21,10 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOLocks.h>
+ #include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOMessage.h>
++#include <libkern/c++/OSNumber.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <libkern/OSKextLib.h>
+@@ -28,6 +33,8 @@
+ #include <mach/kmod.h>
+ #include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
++#include <string.h>
++#include "InteractionControl.h"
+ #include "LiuqinStatus.h"
+ #include "ThermalProbe.h"
+ 
+@@ -47,6 +54,20 @@ void sheng_battery_watch(void);   // ShengBattery.cpp: someone looks at the powe
+ int boot_reset_next(int where, char *text, unsigned cap);   // BootReset.c
+ void liuqin_status_static_init(void) __asm__("__GLOBAL__sub_I_LiuqinStatus.cpp");
+ void liuqin_status_probe(void);
++extern volatile uint32_t sheng_power_mode;
++extern uint32_t liuqin_heat_limited;
++extern uint32_t liuqin_touch_latency[9] __attribute__((weak_import));
++int liuqin_interaction_gpu_busy(void) __attribute__((weak_import));
++int liuqin_refresh_set(unsigned) __attribute__((weak_import));
++unsigned liuqin_refresh_get(void) __attribute__((weak_import));
++unsigned liuqin_interaction_mode(void);
++unsigned liuqin_external_input_count(void);
++static unsigned selection, externalInputs;
++unsigned liuqin_interaction_mode(void) {
++    return lq_effective(__atomic_load_n(&selection, __ATOMIC_ACQUIRE),
++                        __atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE), 0);
++}
++unsigned liuqin_external_input_count(void) {return __atomic_load_n(&externalInputs, __ATOMIC_RELAXED);}
+ }
+ 
+ class LiuqinStatus : public IOService {
+@@ -55,12 +76,68 @@ class LiuqinStatus : public IOService {
+     uint64_t last = 0, interval = 0, sums[3] = {}, sumNs = 0;
+ 
+     void number(const char *key, int64_t value) {setProperty(key, static_cast<unsigned long long>(value), 32);}
++    IOLock *commands = nullptr;
++    IOTimerEventSource *rollback = nullptr;
++    lq_refresh trial = {};
++    uint64_t duration = 0;
++    unsigned rate() const {return rollback && liuqin_refresh_get ? liuqin_refresh_get() : 0;}
++    void publishMode() {
++        const unsigned chosen = __atomic_load_n(&selection, __ATOMIC_ACQUIRE);
++        number("interaction-mode", chosen);
++        number("interaction-effective", lq_effective(chosen, __atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE),
++               __atomic_load_n(&liuqin_heat_limited, __ATOMIC_ACQUIRE)));
++    }
++    static void expired(OSObject *owner, IOTimerEventSource *) {
++        static_cast<LiuqinStatus *>(owner)->display(LQ_TIMEOUT, 0);
++    }
++    IOReturn display(lq_command command, uint64_t value) {
++        if (!rollback) return kIOReturnUnsupported;
++        // The display work loop can cause clients to re-read status. Never hold the readings lock across it.
++        if (!IOLockTryLock(commands)) {
++            if (command == LQ_TIMEOUT) rollback->setTimeoutMS(100);
++            return kIOReturnBusy;
++        }
++        const uint64_t now = mach_continuous_time();
++        if (command == LQ_TIMEOUT && !trial.pending) {
++            IOLockUnlock(commands);
++            return kIOReturnSuccess;
++        }
++        // Never change the desktop without an armed watchdog. Sleep consumes the trial too.
++        if (command == LQ_TRIAL && !trial.pending &&
++            rollback->wakeAtTime(kIOTimeOptionsContinuous, now + duration, 0) != kIOReturnSuccess) {
++            IOLockUnlock(commands);
++            return kIOReturnNoResources;
++        }
++        const bool ok = lq_refresh_request(&trial, rate(), command, value, now, duration, liuqin_refresh_set);
++        if (trial.pending && command == LQ_TIMEOUT) {
++            // A stale callback may run during a newer trial. An expired rollback can also fail during wake.
++            if (now >= trial.deadline || rollback->wakeAtTime(kIOTimeOptionsContinuous, trial.deadline, 0) != kIOReturnSuccess)
++                rollback->setTimeoutMS(1000);
++        }
++        IOLockLock(lock);
++        const unsigned hz = rate();
++        if (hz) number("refresh-hz", hz);
++        number("refresh-pending", trial.pending);
++        IOLockUnlock(lock);
++        IOLockUnlock(commands);
++        messageClients(kIOMessageServicePropertyChange);
++        return ok ? kIOReturnSuccess : kIOReturnIOError;
++    }
+     void update() {
+         if (!lock) return;   // read while it is being attached, before begin()
+         IOLockLock(lock);
+         const uint64_t now = mach_absolute_time();
+         if (last && now - last < interval) {IOLockUnlock(lock); return;}
+         last = now;
++        publishMode();
++        if (&liuqin_touch_latency) {
++            static const char *const keys[] = {"touch-us-500", "touch-us-1000", "touch-us-2000", "touch-us-4000",
++                "touch-us-8000", "touch-us-16000", "touch-us-over", "touch-skipped", "touch-hid-errors"};
++            for (unsigned i = 0; i < 9; ++i) number(keys[i], __atomic_load_n(&liuqin_touch_latency[i], __ATOMIC_RELAXED));
++        }
++        const unsigned current = rate();
++        number("refresh-switchable", lq_rate(current));
++        if (current) number("refresh-hz", current);
+         const uint64_t ns = __atomic_load_n(&native_cpufreq_sum_ns, __ATOMIC_ACQUIRE);
+         for (unsigned d = 0; d < 3; ++d) {
+             const uint64_t sum = __atomic_load_n(&native_cpufreq_sum[d], __ATOMIC_RELAXED);
+@@ -99,6 +176,14 @@ public:
+         lock = IOLockAlloc();
+         if (!lock) return false;
+         nanoseconds_to_absolutetime(500 * 1000 * 1000ull, &interval);
++        nanoseconds_to_absolutetime(15000000000ull, &duration);
++        if (liuqin_refresh_set && liuqin_refresh_get && (commands = IOLockAlloc())) {
++            IOWorkLoop *loop = IOWorkLoop::workLoop();
++            IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(this, &LiuqinStatus::expired);
++            if (loop && timer && loop->addEventSource(timer) == kIOReturnSuccess) rollback = timer;
++            else {OSSafeReleaseNULL(timer); OSSafeReleaseNULL(loop);}
++        }
++        number("refresh-pending", 0);
+         uint32_t hz = 0;
+         if (PE_parse_boot_argn("vsync", &hz, sizeof hz) && hz) number("refresh-hz", hz);
+         update();
+@@ -106,6 +191,9 @@ public:
+     }
+     // The two ways a process reads: one property by its name, or all of them.
+     OSObject *copyProperty(const char *key) const override {
++        // Fast path for the keyboard. No sensor reads on a foreground animation.
++        if (key && !strcmp(key, "interaction-simplify"))
++            return OSNumber::withNumber(liuqin_interaction_gpu_busy && liuqin_interaction_gpu_busy() ? 1ull : 0ull, 32);
+         const_cast<LiuqinStatus *>(this)->update();
+         return IOService::copyProperty(key);
+     }
+@@ -118,9 +206,34 @@ public:
+         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+         OSString *name = dict && dict->getCount() == 1 ? OSDynamicCast(OSString, dict->getObject("request-next")) : nullptr;
+         const int target = name ? lq_restart_target(name->getCStringNoCopy()) : -1;
+-        if (target < 0) return kIOReturnBadArgument;
++        if (!dict || dict->getCount() != 1 || !lock) return kIOReturnBadArgument;
+         if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
+             IOUserClient::clientHasPrivilege(current_task(), "console") != kIOReturnSuccess) return kIOReturnNotPrivileged;
++        if (target < 0) {
++            if (OSNumber *input = OSDynamicCast(OSNumber, dict->getObject("input-pulse"))) {
++                if (input->unsigned64BitValue() != 1) return kIOReturnBadArgument;
++                __atomic_fetch_add(&externalInputs, 1u, __ATOMIC_RELAXED);
++                return kIOReturnSuccess;
++            }
++            if (OSNumber *mode = OSDynamicCast(OSNumber, dict->getObject("interaction-mode"))) {
++                const uint64_t value = mode->unsigned64BitValue();
++                if (!lq_mode_valid(value)) return kIOReturnBadArgument;
++                IOLockLock(lock);
++                __atomic_store_n(&selection, (unsigned)value, __ATOMIC_RELEASE);
++                publishMode();
++                IOLockUnlock(lock);
++                messageClients(kIOMessageServicePropertyChange);
++                return kIOReturnSuccess;
++            }
++            static const struct {const char *key; lq_command cmd;} requests[] = {
++                {"refresh-trial", LQ_TRIAL}, {"refresh-confirm", LQ_CONFIRM},
++                {"refresh-cancel", LQ_CANCEL}
++            };
++            for (const auto &request : requests)
++                if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject(request.key)))
++                    return display(request.cmd, n->unsigned64BitValue());
++            return kIOReturnBadArgument;
++        }
+         char text[96];
+         IOLockLock(lock);
+         const int refused = boot_reset_next(target, text, sizeof text);
+diff --git a/package/LoginFirst.c b/package/LoginFirst.c
+index b0460983d90274039591047b0a85a1c7f2f88f6f..856d7fc4a1e77abb9d5e10af1e95aa41961e8acf 100644
+--- a/package/LoginFirst.c
++++ b/package/LoginFirst.c
+@@ -1,14 +1,15 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // The desktop comes first when somebody signs in. macOS starts about 250 programs in the first 25 s after the password and all eight cores are
+ // taken for a minute and a half. The programs that draw the wallpaper do it on threads of the lowest class: on 0.1.17 (2026-12-29) they were
+-// ready for 19 s and ran for less than one, and the desktop stood there with a black background for the last 8 of them. login-first=, all of it when it
+-// is not given:
++// ready for 19 s and ran for less than one, and the desktop stood there with a black background for the last 8 of them. login-first= (default 47):
+ //   1  the threads of the wallpaper's programs count as ones the user waits for, for the first HoldMs
+ //   2  programs that index, learn, back up and report wait: those of `later' that run in the first HoldMs are background tasks (what taskpolicy -b
+ //      does), and get their own class back one after the other, one in ReleaseMs
+ //   8  as 1, for the programs of iCloud Drive's folders. Finder asks fileproviderd for them when it starts, waits 5 s, and takes no answer for "Desktop &
+ //      Documents Folders is off". On 0.2.3 (2026-12-30) the answer took more than 16 s, and Finder had not corrected itself half a minute later
+-// From the Dock's first start, once in a start of macOS. All of it is taken back.
++//  16  together with flag 2, restore the selected indexers last, from 60 s after Dock. Opt in with 31.
++// The login pass runs once from Dock's first start.
++//  32  after that pass, briefly background selected indexers during busy interaction. Use 15 for login only.
+ //   4  before that, at the login page, audiomxd is a background task: it asks the signed-in user's audioaccessoryd for something, there is no
+ //      user, and it asks again at once, about 190 times a second. With configd and logd, which it keeps busy, that took 1.7 cores for as long as
+ //      nobody signed in (0.1.17, 2026-12-29)
+@@ -26,6 +27,8 @@ struct proc;
+ extern uint32_t liuqin_boot_screen_desktop_ms(void);
+ extern task_t proc_task(struct proc *);
+ extern int proc_pid(struct proc *);
++extern uint64_t proc_uniqueid(struct proc *);
++extern int liuqin_interaction_pressure(void);
+ extern kern_return_t thread_terminate(thread_t);
+ extern void proc_iterate(unsigned, int (*)(struct proc *, void *), void *, int (*)(struct proc *, void *), void *);
+ extern int fill_taskthreadlist(task_t, void *, int, bool);
+@@ -33,14 +36,19 @@ extern int proc_thread_qos_add_override(task_t, thread_t, uint64_t, int, boolean
+ extern int proc_thread_qos_remove_override(task_t, thread_t, uint64_t, user_addr_t, int);
+ extern void proc_set_task_policy(task_t, int, int, int);
+ extern int proc_get_task_policy(task_t, int, int);
++extern thread_t task_findtid(task_t, uint64_t);
++extern int proc_get_thread_policy(thread_t, int, int);
++extern void proc_set_thread_policy(thread_t, int, int, int);
+ extern void IOSleep(unsigned);
+ 
+ enum {
+     AllLive = 1u << 0 | 1u << 2,
+-    External = 1, DarwinBg = 0x21,                       // TASK_POLICY_EXTERNAL, TASK_POLICY_DARWIN_BG (kern/policy_internal.h)
++    Internal = 0, External = 1, DarwinBg = 0x21,                       // TASK_POLICY_EXTERNAL, TASK_POLICY_DARWIN_BG (kern/policy_internal.h)
+     UserInitiated = 5, Explicit = 3, Resource = 0x4c51,  // THREAD_QOS_USER_INITIATED, ..._PTHREAD_EXPLICIT_OVERRIDE, a number of our own
+     WaitMs = 300, QuietEvery = 10, PassMs = 200, HoldMs = 20000, ReleaseMs = 400,
++    IndexReleaseMs = 60000, StaggerIndexes = 16,
+     Threads = 64, Raised = 448, Held = 128,
++    Interaction = 32, SampleMs = 500, BackgroundMs = 4000, RestMs = 2000,
+ };
+ // Nothing here draws the desktop, and no program that does is known to wait for one of these. mobileassetd and photolibraryd are left out because a
+ // wallpaper can come from them, triald because any program may ask it.
+@@ -56,7 +64,7 @@ static const char *const later[] = {
+ static const char *const folders[] = {"bird", "com.apple.CloudDocs.iCloudDriveFileProvider", "fileproviderd"};
+ static struct login_first {
+     uint32_t mode;
+-    unsigned raised, held, released, missed;
++    unsigned raised, held, released, missed, indexers, children_done;
+     bool lives;   // the one that is released
+     uint64_t thread[Raised], list[Threads];
+     int program[Held];   // process numbers
+@@ -88,6 +96,25 @@ static void raise_threads(struct login_first *s, task_t task)
+     }
+ }
+ 
++// Keep the existing list of managed processes. Only the release order and time change.
++// These services compete for CPU after the initial 20 s, even after the desktop is visible.
++static void remember(struct login_first *s, const char *name, int pid)
++{
++    unsigned at = s->held;
++    if (s->mode & StaggerIndexes) {
++        if (named(name, "corespotlightd") || named(name, "spotlightknowledged") ||
++            named(name, "mdbulkimport") || named(name, "mediaanalysisd")) {
++            ++s->indexers;
++        } else {
++            // Insert before the indexers. The caller checked the capacity.
++            at -= s->indexers;
++            for (unsigned i = s->held; i > at; --i) s->program[i] = s->program[i - 1];
++        }
++    }
++    s->program[at] = pid;
++    ++s->held;
++}
++
+ static int pass(struct proc *p, void *context)
+ {
+     struct login_first *s = context;
+@@ -101,7 +128,7 @@ static int pass(struct proc *p, void *context)
+         if (!named(name, later[i])) continue;
+         if (proc_get_task_policy(task, External, DarwinBg)) return 0;   // by us, or by somebody else, who then ends it
+         if (s->held == Held) {++s->missed; return 0;}
+-        s->program[s->held++] = pid;
++        remember(s, name, pid);
+         proc_set_task_policy(task, External, DarwinBg, 1);
+         return 0;
+     }
+@@ -136,8 +163,10 @@ static int release_rest(struct proc *p, void *context)
+     struct login_first *s = context;
+     const task_t task = proc_task(p);
+     if (!task || !proc_get_task_policy(task, External, DarwinBg)) return 0;
++    // Leave explicitly held indexers alone even if a regular background agent launched one.
++    for (unsigned i = s->released; i < s->held; ++i) if (proc_pid(p) == s->program[i]) return 0;
+     const int parent = proc_ppid(p);
+-    for (unsigned i = 0; i < s->held; ++i)
++    for (unsigned i = s->children_done; i < s->released; ++i)
+         if (parent == s->program[i]) {proc_set_task_policy(task, External, DarwinBg, 0); break;}
+     return 0;
+ }
+@@ -161,6 +190,14 @@ static void desktop_first(struct login_first *s)
+     printf("LIUQIN LOGIN: the desktop came first: %u threads of the wallpaper's and the folders' programs, %u programs waited, %u did not fit\n",
+            s->raised, s->held, s->missed);
+     for (; s->released < s->held; ++s->released) {
++        if (s->indexers && s->released == s->held - s->indexers) {
++            if (s->released) proc_iterate(AllLive, release_rest, s, NULL, NULL);
++            s->children_done = s->released;
++            const uint32_t elapsed = liuqin_boot_screen_desktop_ms();
++            printf("LIUQIN LOGIN: restoring %u indexers from %u ms after Dock\n",
++                   s->indexers, elapsed < IndexReleaseMs ? IndexReleaseMs : elapsed);
++            if (elapsed < IndexReleaseMs) IOSleep(IndexReleaseMs - elapsed);
++        }
+         s->lives = false;
+         proc_iterate(AllLive, release, s, NULL, NULL);
+         if (s->lives) IOSleep(ReleaseMs);
+@@ -169,6 +206,80 @@ static void desktop_first(struct login_first *s)
+     printf("LIUQIN LOGIN: all programs have their own class again, %u ms after the Dock's start\n", liuqin_boot_screen_desktop_ms());
+ }
+ 
++// Task-level Darwin background policy would pass to children. Change only the
++// threads present at the start of each interval. Never hold references over sleep.
++static struct interaction {
++    struct { uint64_t process, tid; } changed[Held];
++    uint64_t list[Threads];
++    unsigned count;
++} interaction;
++
++static int adjust_indexer(struct proc *p, void *context)
++{
++    static const char *const names[] = {
++        "corespotlightd", "spotlightknowledged", "mdbulkimport", "mdworker_shared", "mediaanalysisd", "photoanalysisd",
++    };
++    struct interaction *s = context;
++    const char *name = proc_best_name(p);
++    unsigned i = 0;
++    const unsigned total = sizeof names / sizeof names[0];
++    while (i < total && strcmp(name, names[i])) ++i;
++    if (i == total || s->count == Held || proc_pid(p) <= 1) return 0;
++    const task_t task = proc_task(p);
++    const uint64_t id = proc_uniqueid(p);
++    if (!task || !id || proc_get_task_policy(task, External, DarwinBg) || proc_get_task_policy(task, Internal, DarwinBg)) return 0;
++    const int count = fill_taskthreadlist(task, s->list, Threads, true) / (int)sizeof s->list[0];
++    for (int k = 0; k < count && s->count < Held; ++k) {
++        const uint64_t tid = s->list[k];
++        if (!tid) continue;
++        thread_t t = task_findtid(task, tid);
++        if (!t) continue;
++        if (!proc_get_thread_policy(t, External, DarwinBg) && !proc_get_thread_policy(t, Internal, DarwinBg)) {
++            s->changed[s->count].process = id;
++            s->changed[s->count++].tid = tid;
++            proc_set_thread_policy(t, External, DarwinBg, 1);
++        }
++        thread_deallocate(t);
++    }
++    return 0;
++}
++
++static int restore_indexer(struct proc *p, void *context)
++{
++    const struct interaction *s = context;
++    const uint64_t id = proc_uniqueid(p);
++    const task_t task = proc_task(p);
++    if (!task || !id) return 0;
++    for (unsigned i = 0; i < s->count; ++i) {
++        if (s->changed[i].process != id) continue;
++        thread_t t = task_findtid(task, s->changed[i].tid);
++        if (!t) continue; // exited or replaced, even if the PID was reused
++        if (proc_get_thread_policy(t, External, DarwinBg)) proc_set_thread_policy(t, External, DarwinBg, 0);
++        thread_deallocate(t);
++    }
++    return 0;
++}
++
++static void after_login(struct interaction *s)
++{
++    unsigned remaining = 0, rest = 0;
++    for (;;) {
++        const bool pressure = liuqin_interaction_pressure() != 0;
++        if (s->count && (!pressure || !remaining)) {
++            proc_iterate(AllLive, restore_indexer, s, NULL, NULL);
++            s->count = 0;
++            rest = RestMs / SampleMs;
++        } else if (pressure && !rest && !s->count) {
++            proc_iterate(AllLive, adjust_indexer, s, NULL, NULL);
++            if (s->count) remaining = BackgroundMs / SampleMs;
++            else rest = RestMs / SampleMs;  // avoid repeated scans when there is nothing to adjust
++        }
++        IOSleep(SampleMs);
++        if (remaining) --remaining;
++        if (rest) --rest;
++    }
++}
++
+ static void worker(void *context, wait_result_t unused)
+ {
+     struct login_first *s = context;
+@@ -181,14 +292,15 @@ static void worker(void *context, wait_result_t unused)
+     quiet = 0;
+     if (s->mode & 4) proc_iterate(AllLive, audio, &quiet, NULL, NULL);
+     if (s->mode & 11) desktop_first(s);
++    if (s->mode & Interaction) after_login(&interaction);
+     thread_terminate(current_thread());
+ }
+ 
+ void liuqin_login_first_start(void)
+ {
+     thread_t thread = NULL;
+-    first.mode = 15;
++    first.mode = 15 | Interaction;
+     PE_parse_boot_argn("login-first", &first.mode, sizeof first.mode);
+-    if (!(first.mode & 15)) return;
++    if (!(first.mode & (15 | Interaction))) return;
+     if (kernel_thread_start(worker, &first, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+ }
+diff --git a/package/ThermalProbe.cpp b/package/ThermalProbe.cpp
+index 81de4a86566d767bddf6f504af9011a069c4c6ea..cb127a4349d609f7b2de05a6f2b6883cfe8c3070 100644
+--- a/package/ThermalProbe.cpp
++++ b/package/ThermalProbe.cpp
+@@ -48,6 +48,8 @@ volatile int32_t native_thermal_now[THERMAL_GROUPS], native_thermal_peak[THERMAL
+ // kern.unixnu_power_mode (BootDiagExport.c), where UniXNU's unixnu-power-bridge writes macOS's power mode: 1 is Low Power Mode.
+ // Both are here: BootDiagExport.c calls the function when there is one, and the build makes an empty one where there is none.
+ volatile uint32_t sheng_power_mode;
++// Distinguish a temperature clamp from the macOS Low Power Mode ceiling.
++uint32_t liuqin_heat_limited;
+ void sheng_power_policy_set_mode(uint32_t mode, int from_userspace);
+ void sheng_power_policy_set_mode(uint32_t mode, int) {__atomic_store_n(&sheng_power_mode, mode, __ATOMIC_RELEASE);}
+ // HeatLimit.h: what the three domains (CpuFreqProbe.cpp) and the GPU (PongAdrenoPlatform.cpp) may use of their highest frequency
+@@ -206,6 +208,7 @@ void heatThread(void *, wait_result_t) {
+             native_heat_limit_pm[i] = saver && heat_limit_saver(i) < limit[i].pm ? heat_limit_saver(i) : limit[i].pm;
+             now |= limit[i].pm != HEAT_FULL;
+         }
++        __atomic_store_n(&liuqin_heat_limited, (uint32_t)now, __ATOMIC_RELEASE);
+         // The first and the last, and one a minute between them.
+         if (now == limited && (!now || ++looks < 60000 / HEAT_PERIOD_MS)) continue;
+         limited = now;
+diff --git a/package/TouchProbe.cpp b/package/TouchProbe.cpp
+index 70fcb95021311643f4bb50ba47e73d894d9173ef..fe211bcd8aa3bd959e744dcc2c4a96a87d7347ac 100644
+--- a/package/TouchProbe.cpp
++++ b/package/TouchProbe.cpp
+@@ -19,6 +19,7 @@
+ #include <IOKit/IOLocks.h>
+ #include <pexpert/pexpert.h>
+ #include "AppsSmmuLock.h"
++#include "InteractionControl.h"
+ extern "C" {
+ #include "GeniSpi.h"
+ #include "NvtProtocol.h"
+@@ -37,6 +38,7 @@ extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import))
+ }
+ 
+ extern "C" {
++uint32_t liuqin_touch_latency[9];
+ char native_touch_rows[4][120];
+ char native_touch_trace[8][120];
+ volatile uint32_t native_touch_loop_step;
+@@ -740,7 +742,7 @@ static void recordPaths(const nvt_touch_core &core, touch_trace_row frame) {
+ static void touchIrq(void *) {
+     if (!(gTouchPin[0xc / 4] & 1)) {native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return;}
+     gTouchPin[0xc / 4] = 0;
+-    if (pathTrace.lock) __atomic_store_n(&lastTouchIrq, mach_absolute_time(), __ATOMIC_RELEASE);
++    __atomic_store_n(&lastTouchIrq, mach_absolute_time(), __ATOMIC_RELEASE);
+     native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1;
+     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
+     thread_wakeup((event_t)&gTouchIrqEvents);
+@@ -939,6 +941,7 @@ static void touchThread(void *, wait_result_t) {
+         IOLog("liuqin touch: ready fw=%s ver=0x%02x pid=0x%04x %ux%u abs=%ux%u bit16=%u irq=%u\n",
+               chosenFw, info.fw_ver, info.pid, info.x_num, info.y_num, absXMax, absYMax, is16Bit ? 1u : 0u, irqArmed ? 1u : 0u);
+         uint32_t seen = gTouchIrqEvents;
++        uint64_t seenIrq = 0;
+         unsigned prevCount = 0;
+         uint64_t liftGuardTicks = 0;
+         nanoseconds_to_absolutetime(50000000ull, &liftGuardTicks);   // 50 ms safety poll while fingers are down
+@@ -1066,7 +1069,8 @@ static void touchThread(void *, wait_result_t) {
+             }
+ #endif
+             const uint64_t irq = __atomic_load_n(&lastTouchIrq, __ATOMIC_ACQUIRE);
+-            (void)irq;
++            const bool freshIrq = irqArmed && irq && irq != seenIrq;
++            seenIrq = irq;
+             const bool high = (rd32(s->tlmmIrq.va, 4) & 1) != 0;
+             s->irqHigh = high;
+             if (high) ++s->irqSeen;
+@@ -1136,7 +1140,21 @@ static void touchThread(void *, wait_result_t) {
+             if ((n > 0 || prevCount > 0) && !gScriptedDown) {
+                 native_touch_contacts = n;
+                 if (n > 0) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
++                const uint32_t before = native_touch_hid_reports;
+                 publish(n, out);
++                // The sink uses runAction synchronously. Exclude polling, skipped callbacks,
++                // ambiguous retries and overlapping interrupts. Never store contact data here.
++                const uint64_t end = touchTicks();
++                const bool fresh = freshIrq && end >= irq && &native_hid_input_results &&
++                                   __atomic_load_n(&lastTouchIrq, __ATOMIC_ACQUIRE) == irq;
++                unsigned bucket = lq_touch_sample(fresh, before, native_touch_hid_reports,
++                                                  fresh ? native_hid_input_results[6] : -1);
++                if (bucket == LQ_OK) {
++                    uint64_t ns = 0;
++                    absolutetime_to_nanoseconds(end - irq, &ns);
++                    bucket = lq_touch_bucket(ns);
++                }
++                __atomic_fetch_add(&liuqin_touch_latency[bucket], 1u, __ATOMIC_RELAXED);
+                 prevCount = n;
+             }
+             touchCostAdd(8, processAt);
+diff --git a/patches/gopframebuffer/0004-switch-desktop-refresh.patch b/patches/gopframebuffer/0004-switch-desktop-refresh.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..00617e60acdb8e5c3fe67211889316d4facfc940
+--- /dev/null
++++ b/patches/gopframebuffer/0004-switch-desktop-refresh.patch
+@@ -0,0 +1,110 @@
++Keep the firmware scanout intact. Switch the primary macOS software clock and its one advertised timing together.
++diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
++--- a/NativeLegacyDisplay.cpp
+++++ b/NativeLegacyDisplay.cpp
++@@ -28,6 +28,7 @@
++ #include <pexpert/pexpert.h>
++ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++ #include <IOKit/IODeviceTreeSupport.h>
+++#include <IOKit/IOMessage.h>
++ #include <libkern/OSKextLib.h>
++ #include <kern/thread.h>
++ #endif
++@@ -1628,12 +1629,18 @@
++                 OSSafeReleaseNULL(vblankWakeSource);
++             }
++         }
+++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+++        attachRefresh();
+++#endif
++         // A client may already have registered: arm under the gate, like the registration does.
++         loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
++             static_cast<NativeLegacyDisplay *>(owner)->armVsync();return kIOReturnSuccess;
++         },this);
++     }
++     void stopVsync() {
+++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+++        detachRefresh();
+++#endif
++         if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);
++         if(latchTimer)latchTimer->cancelTimeout();
++         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
++@@ -2035,8 +2042,13 @@
++     // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
++     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
++         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
++-        unsigned hz=native_legacy_refresh_hz();
++-        if(hz<=60 || hz>240)return true;
+++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+++        const unsigned selected=__atomic_load_n(&runtimeHz,__ATOMIC_ACQUIRE);
+++#else
+++        const unsigned selected=0;
+++#endif
+++        const unsigned hz=selected?selected:native_legacy_refresh_hz();
+++        if((!selected && hz<=60) || hz>240)return true;
++         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
++         const uint64_t interval=(1ull<<32)/hz;
++         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
++@@ -2728,15 +2740,22 @@
++     // tick (vsync=, 60 by default). What is derived: the blanking, from the CVT reduced-blanking rule for that size (a GOP display
++     // has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities. The
++     // physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
++-    bool publishDisplayAttributes(uint32_t width,uint32_t height) {
++-        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
+++    static OSObject *makeDisplayTiming(uint32_t width,uint32_t height,unsigned hz) {
++         uint8_t timingData[80]={};
++         uint32_t hTotal=width+160,vTotal=height+23;
++         auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
++         word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);
++         word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
++         word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
++-        OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
+++        return native_legacy_ioav_timing(timingData,2,4);
+++    }
+++    static void ident(OSObject *element,uint64_t id) {
+++        auto base=reinterpret_cast<uint8_t *>(element);uint32_t score=(uint32_t)id;
+++        memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);
+++    }
+++    bool publishDisplayAttributes(uint32_t width,uint32_t height) {
+++        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
+++        OSObject *timing=makeDisplayTiming(width,height,hz);
++         OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
++         OSDictionary *attributes=OSDictionary::withCapacity(16),*product=OSDictionary::withCapacity(8),*chromaticity=OSDictionary::withCapacity(3);
++         OSDictionary *white=point(20493,21561),*transport=OSDictionary::withCapacity(2),*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);
++@@ -2745,10 +2764,6 @@
++         do {
++             if(!timing || !color || !attributes || !product || !chromaticity || !white || !transport || !source || !scaling ||
++                !colors || !timings || !timingColors)break;
++-            auto ident=[](OSObject *element,uint64_t id){
++-                auto base=reinterpret_cast<uint8_t *>(element);uint32_t score=(uint32_t)id;
++-                memcpy(base+kIOAVElementID,&id,8);memcpy(base+kIOAVElementScore,&score,4);
++-            };
++             ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
++             if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
++             native_legacy_ioav_timing_colors(timing,timingColors);
++@@ -2892,8 +2907,14 @@
++     // Real Apple Silicon Macs report 0 (no color remap); a non-zero value makes QuartzCore's IOMFBDisplay::copy_surface()
++     // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
++     uint32_t colorRemapMode=0;
+++    unsigned runtimeHz=0;
+++    void attachRefresh();
+++    void detachRefresh();
+++    IOReturn changeRefresh(unsigned);
++     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
++-        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
+++        const unsigned selected=__atomic_load_n(&runtimeHz,__ATOMIC_ACQUIRE);
+++        const unsigned active=kDisplayTimingID+(selected && selected!=native_legacy_refresh_hz());
+++        if(colorID!=kDisplayColorID || timingID!=active)return kIOReturnBadArgument;
++         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
++         setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
++         return kIOReturnSuccess;
++@@ -2924,6 +2945,9 @@
++     NATIVE_LEGACY_LEAVES(LEAF)
++ #undef LEAF
++ };
+++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+++#include "LiuqinRefresh.h"
+++#endif
++ OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
++ extern "C" IOReturn native_legacy_relbuf_notify(void *display,uint32_t swapID,uint64_t time1,uint64_t time2) {
++     if(!display || !swapID)return kIOReturnBadArgument;
+diff --git a/scripts/build-liuqin-gop-display-27.py b/scripts/build-liuqin-gop-display-27.py
+index 2fb0333bf930568e272a1b1cd2ede4c92a253f5e..91ef8028ed8da852ff84a78c3801fa77a068b29f 100644
+--- a/scripts/build-liuqin-gop-display-27.py
++++ b/scripts/build-liuqin-gop-display-27.py
+@@ -335,6 +335,9 @@ if 'directBootStride' not in nld_text:
+         # until the SM8475 DPU 8.1 auto-detection is re-ported onto the new driver.
+         print('NOTE: NativeLegacyDisplay direct-scanout source changed; retaining upstream code (liuqin uses dpu-scanout=0)')
+ 
++if MACOS:
++    # build-arm-driver puts OUT on the include path for the generated ABI header.
++    (OUT / 'LiuqinRefresh.h').write_bytes((ROOT / 'kits/sheng/LiuqinRefresh.h').read_bytes())
+ print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+ 
+ 
+@@ -369,6 +372,10 @@ symbols = []
+ for i in range(count):
+     ix, kind, section, _, va = struct.unpack_from('<IBBHQ', raw, sy + i * 16)
+     symbols.append((raw[strings + ix:raw.index(b'\0', strings + ix)].decode(), va, kind))
++if MACOS:
++    exported = {name for name, _, kind in symbols if (kind & 0x0f) == 0x0f}  # N_SECT | N_EXT
++    require({'_liuqin_refresh_get', '_liuqin_refresh_set'} <= exported,
++            'Missing macOS refresh controls. Apply the device GopFramebuffer patches before building.')
+ vtable = next(va for name, va, _ in symbols if name == '__ZTV19NativeLegacyDisplay')
+ entries = {}
+ for segment in image['segments']:
+@@ -1157,6 +1164,10 @@ sources = [
+     KITS / 'ShengBattery.cpp',
+     KITS / 'LiuqinStatus.cpp',
+     KITS / 'LiuqinStatus.h',
++    KITS / 'InteractionControl.h',
++    KITS / 'InteractionBoost.h',
++    KITS / 'InteractionInput.h',
++    KITS / 'LiuqinRefresh.h',
+     KITS / 'SoftwareAesProbe.cpp', aes_src, aes_src.with_name('OriginalAESABI.h'),
+     KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
+     KITS / 'AudioProbe.cpp',
+diff --git a/scripts/build-status-app.sh b/scripts/build-status-app.sh
+index 39178d3560ffc924ed92545ce667098229b32c34..4b8e1a3e8e880cd675e3a8eebed7934a97b014f7 100755
+--- a/scripts/build-status-app.sh
++++ b/scripts/build-status-app.sh
+@@ -12,6 +12,8 @@ if [ ! -d "$OUT/source/.git" ]; then git clone -q "$FROM" "$OUT/source"; fi
+ cd "$OUT/source"
+ git checkout -q --force --detach "$COMMIT"
+ git apply --index "$ROOT"/status/*.patch
++cp "$ROOT"/status/{InteractionMenu.h,InteractionMenu.m,InteractionInput.m} src/
++git add src/{InteractionMenu.h,InteractionMenu.m,InteractionInput.m}
+ cp "$ROOT/status/AppIcon.icns" resources/AppIcon.icns
+ # A commit of its own, so that the app calls itself a development build and does not offer to replace itself with one without the
+ # patches. Its date is fixed: the same sources give the same app.
+@@ -21,6 +23,8 @@ export SDK=$(xcrun --sdk macosx --show-sdk-path) CC=$(xcrun -f clang) LD=$(xcrun
+ # build.py speaks rcodesign's command line; codesign takes the app, its last word.
+ printf '#!/bin/bash\nexec codesign --force --sign - "${@: -1}"\n' > "$OUT/sign"; chmod 755 "$OUT/sign"
+ export SIGNER="'$OUT/sign'"
++"$CC" -isysroot "$SDK" -std=c11 -Wall -Wextra -Werror "$ROOT/status/InteractionMenuTest.c" -o "$OUT/menu-test"
++"$OUT/menu-test"
+ python3 build.py "$OUT/build"
+ OUT="$OUT/tests" tests/run
+ codesign --verify --strict "$OUT/build/MiPadTools.app"
+diff --git a/status/0008-interaction.patch b/status/0008-interaction.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..16e210a993a0692755636fc76e1611567bbd07fc
+--- /dev/null
++++ b/status/0008-interaction.patch
+@@ -0,0 +1,77 @@
++liuqin: add interaction and display choices to the existing More menu
++
++diff --git a/build.py b/build.py
++index d85b28c..dbd4839 100644
++--- a/build.py
+++++ b/build.py
++@@ -24,7 +24,7 @@ REPOSITORY = 'yzddmr6/ErhaiStatus'
++ MIN_MACOS = '14.0'
++ LANGUAGES = ('en', 'zh-Hans', 'zh-Hant')
++ SOURCES = ('Registry', 'Prefs', 'Profile', 'SystemMetrics', 'Controls', 'BootSwitch', 'UpdateChecker', 'MenuBarRenderer',
++-           'StatusPopoverView', 'main')
+++           'StatusPopoverView', 'InteractionMenu', 'InteractionInput', 'main')
++ FRAMEWORKS = ('AppKit', 'Foundation', 'CoreFoundation', 'CoreGraphics', 'QuartzCore', 'CoreServices',
++               'ApplicationServices', 'IOKit', 'ServiceManagement', 'SystemConfiguration')
++
++diff --git a/src/main.m b/src/main.m
++index eb3426f..930a835 100644
++--- a/src/main.m
+++++ b/src/main.m
++@@ -8,6 +8,7 @@
++ #import <ServiceManagement/ServiceManagement.h>
++ #import "BootSwitch.h"
++ #import "Controls.h"
+++#import "InteractionMenu.h"
++ #import "MenuBarRenderer.h"
++ #import "Prefs.h"
++ #import "Profile.h"
++@@ -17,6 +18,7 @@
++ #include <math.h>
++ #include <time.h>
++
+++extern void LQStartInput(void);
++ static void limitedPowerCallback(void *context);
++
++ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
++@@ -86,6 +88,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
++
++     NSMenuItem *_updateMenuItem;
++     NSMenuItem *_toolUpdateMenuItem;
+++    LQInteractionMenu *_interaction;
++ }
++
++ - (void)applicationDidFinishLaunching:(NSNotification *)notification {
++@@ -152,6 +155,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
++
++     [self buildStatusBarAndPopover];
++     [self buildMoreMenu];
+++    LQStartInput();
+++    if (![self isSuspended]) [_interaction restore];
++     [self rebuildControlItems];
++     for (ErhaiControl *control in _controls) [control refresh];
++     _popoverController.launchAtLogin = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
++@@ -307,6 +312,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
++         _toolUpdateMenuItem.hidden = YES;
++     }
++     if (_platformUpdater) [self.moreMenu addItem:[NSMenuItem separatorItem]];
+++    _interaction = [[LQInteractionMenu alloc] initWithMenu:self.moreMenu];
+++    [self.moreMenu addItem:[NSMenuItem separatorItem]];
++     add(L(@"menu.customize"), @selector(openCustomizeFromMenu:), @",");
++     [self.moreMenu addItem:[NSMenuItem separatorItem]];
++     add(L(@"app.quit"), @selector(quitApp:), @"q");
++@@ -633,6 +640,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
++
++ - (void)resumeAfterWake {
++     if ([self isSuspended]) return;
+++    [_interaction restore];
++     _power = [_metrics readPowerFull:_popoverOpen];
++     _cpu = [_metrics sampleCpu];
++     _mem = [_metrics sampleMemory];
++@@ -855,6 +863,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
++ }
++
++ - (void)popoverRequestShowMoreMenuFromView:(NSView *)anchorView {
+++    [_interaction refresh];
++     [self refreshUpdateState];
++     NSPoint pt = NSMakePoint(0.0, anchorView.bounds.size.height + 4.0);
++     [self.moreMenu popUpMenuPositioningItem:nil atLocation:pt inView:anchorView];
+diff --git a/status/InteractionInput.m b/status/InteractionInput.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..5dd54e398548e613f0c5b5cf518d6a71450ab7b0
+--- /dev/null
++++ b/status/InteractionInput.m
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Bridge pointer activity and aggregate hardware keyboard counters to the same
++// governor input as the panel and keyboard cover. No event tap or key data.
++#import <AppKit/AppKit.h>
++#import <CoreGraphics/CoreGraphics.h>
++#import <IOKit/IOKitLib.h>
++
++static io_service_t service;
++static NSTimeInterval lastPulse;
++static void pulse(void) {
++    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
++    if (now - lastPulse < 0.008) return;
++    lastPulse = now;
++    IORegistryEntrySetCFProperty(service, CFSTR("input-pulse"), (__bridge CFNumberRef)@1);
++}
++
++static uint32_t keyboardCount(void) {
++    return CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown) +
++           CGEventSourceCounterForEventType(kCGEventSourceStateHIDSystemState, kCGEventFlagsChanged);
++}
++
++void LQStartInput(void) {
++    if (service) return;
++    service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("LiuqinStatus"));
++    if (!service) return;
++    CFTypeRef property = IORegistryEntryCreateCFProperty(service, CFSTR("interaction-mode"), kCFAllocatorDefault, 0);
++    if (!property) { IOObjectRelease(service); service = 0; return; }
++    CFRelease(property);
++    const NSEventMask pointers = NSEventMaskMouseMoved | NSEventMaskScrollWheel |
++        NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown |
++        NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged |
++        NSEventMaskMagnify | NSEventMaskRotate | NSEventMaskSwipe;
++    [NSEvent addGlobalMonitorForEventsMatchingMask:pointers handler:^(NSEvent *event) {
++        (void)event;
++        pulse();
++    }];
++    [NSEvent addLocalMonitorForEventsMatchingMask:pointers | NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
++        pulse();
++        return event;
++    }];
++    // Global keyboard event monitors require extra permissions. Read only changes
++    // of the aggregate count. Pause this fallback while the displays sleep.
++    __block uint32_t previous = keyboardCount();
++    NSTimer *keys = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
++        (void)timer;
++        uint32_t current = keyboardCount();
++        if (current != previous) pulse();
++        previous = current;
++    }];
++    keys.tolerance = 0.01;
++    [NSRunLoop.mainRunLoop addTimer:keys forMode:NSRunLoopCommonModes];
++    NSNotificationCenter *center = NSWorkspace.sharedWorkspace.notificationCenter;
++    [center addObserverForName:NSWorkspaceScreensDidSleepNotification object:nil queue:NSOperationQueue.mainQueue
++                   usingBlock:^(NSNotification *note) { (void)note; keys.fireDate = NSDate.distantFuture; }];
++    [center addObserverForName:NSWorkspaceScreensDidWakeNotification object:nil queue:NSOperationQueue.mainQueue
++                   usingBlock:^(NSNotification *note) {
++                       (void)note;
++                       previous = keyboardCount();
++                       keys.fireDate = NSDate.date;
++                   }];
++}
+diff --git a/status/InteractionMenu.h b/status/InteractionMenu.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdf4fb2da00b2d7957b06883e63e578a5b45b4b3
+--- /dev/null
++++ b/status/InteractionMenu.h
+@@ -0,0 +1,68 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Menu actions consume a fresh snapshot. An absent registry property is -1.
++#pragma once
++#include <stdbool.h>
++
++#define LQ_MODE_PREF "LQInteractionMode"
++#define LQ_HZ_PREF "LQConfirmedHz"
++
++typedef struct {
++    int mode, effective, hz, switchable, pending;
++    double desktopHz;
++    void *context;
++    bool (*write)(void *context, const char *key, int value);
++    void (*save)(const char *key, int value);
++} LQMenu;
++
++static inline bool lqMode(int mode) { return mode >= 0 && mode <= 3; }
++
++static inline bool lqChooseMode(LQMenu menu, int mode) {
++    if (!lqMode(menu.mode) || !lqMode(mode) || !menu.write(menu.context, "interaction-mode", mode)) return false;
++    menu.save(LQ_MODE_PREF, mode);
++    return true;
++}
++
++static inline bool lqHz(int hz) { return hz == 60 || hz == 120; }
++
++static inline bool lqCanSwitch(LQMenu menu) {
++    return menu.switchable == 1 && menu.pending == 0 && lqHz(menu.hz);
++}
++
++static inline bool lqTrial(LQMenu menu, int hz) {
++    return lqCanSwitch(menu) && lqHz(hz) && menu.hz != hz && menu.write(menu.context, "refresh-trial", hz);
++}
++
++static inline bool lqDesktopMatches(LQMenu menu, int hz) {
++    return menu.desktopHz >= hz - 1.0 && menu.desktopHz <= hz + 1.0;
++}
++
++static inline bool lqConfirmRate(LQMenu menu, int hz) {
++    return lqHz(hz) && menu.pending == hz && menu.hz == hz && lqDesktopMatches(menu, hz) &&
++           menu.write(menu.context, "refresh-confirm", hz);
++}
++
++static inline bool lqFinishTrial(LQMenu menu, int hz, bool confirm) {
++    if (!lqHz(hz) || menu.pending != hz) return false;
++    if (!confirm) return menu.write(menu.context, "refresh-cancel", 1);
++    if (!lqConfirmRate(menu, hz)) return false;
++    menu.save(LQ_HZ_PREF, hz);
++    return true;
++}
++
++// Login and wake may both run. Write only differences and never overwrite a pending trial.
++static inline bool lqRestore(LQMenu menu, int mode, int hz) {
++    if (!lqMode(mode)) mode = 0;
++    if (!lqHz(hz)) hz = 60;
++    bool ready = lqMode(menu.mode) && (menu.mode == mode || menu.write(menu.context, "interaction-mode", mode));
++    if (menu.pending > 0 || menu.hz == hz) return ready;
++    return ready && lqTrial(menu, hz);
++}
++
++#ifdef __OBJC__
++#import <AppKit/AppKit.h>
++@interface LQInteractionMenu : NSObject
++- (instancetype)initWithMenu:(NSMenu *)menu;
++- (void)restore;
++- (void)refresh;
++@end
++#endif
+diff --git a/status/InteractionMenu.m b/status/InteractionMenu.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f6b73fa9d7bcf6c32eb9b19a8edf90000fa5c70
+--- /dev/null
++++ b/status/InteractionMenu.m
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#import "InteractionMenu.h"
++#import "Registry.h"
++#import <CoreGraphics/CoreGraphics.h>
++#include <limits.h>
++
++extern void LQStartInput(void);
++
++static int number(id value) {
++    int64_t n;
++    return ErhaiRegInt(value, &n) && n >= 0 && n <= INT_MAX ? (int)n : -1;
++}
++
++static bool writeProperty(void *context, const char *key, int value) {
++    io_service_t service = [(__bridge ErhaiService *)context service];
++    NSDictionary *request = @{ @(key): @(value) };
++    return service && IORegistryEntrySetCFProperties(service, (__bridge CFDictionaryRef)request) == KERN_SUCCESS;
++}
++
++static void savePreference(const char *key, int value) {
++    [NSUserDefaults.standardUserDefaults setInteger:value forKey:@(key)];
++}
++
++static NSString *modeName(int mode) {
++    NSArray *names = @[@"自动", @"性能", @"均衡", @"省电", @"系统低电量", @"温控"];
++    return mode >= 0 && mode < (int)names.count ? names[mode] : @"未知";
++}
++
++static void failed(NSString *message) {
++    NSAlert *alert = [[NSAlert alloc] init];
++    alert.messageText = message;
++    [NSApp activate];
++    [alert runModal];
++}
++
++@implementation LQInteractionMenu {
++    ErhaiService *_status;
++    NSTimer *_restoring;
++    NSMenuItem *_modeItem, *_rateItem;
++}
++
++- (instancetype)initWithMenu:(NSMenu *)menu {
++    self = [super init];
++    if (self) {
++        _status = [[ErhaiService alloc] initWithClass:@"LiuqinStatus"];
++        _modeItem = [menu addItemWithTitle:@"交互模式" action:NULL keyEquivalent:@""];
++        _rateItem = [menu addItemWithTitle:@"刷新率" action:NULL keyEquivalent:@""];
++        for (NSMenuItem *item in @[_modeItem, _rateItem]) {
++            item.submenu = [[NSMenu alloc] initWithTitle:item.title];
++            item.submenu.autoenablesItems = NO;
++        }
++        for (int i = 0; i <= 3; i++) {
++            NSMenuItem *item = [_modeItem.submenu addItemWithTitle:modeName(i) action:@selector(chooseMode:) keyEquivalent:@""];
++            item.tag = i;
++            item.target = self;
++        }
++        for (int hz = 60; hz <= 120; hz += 60) {
++            NSString *label = [NSString stringWithFormat:@"%d Hz", hz];
++            NSMenuItem *item = [_rateItem.submenu addItemWithTitle:label action:@selector(tryRate:) keyEquivalent:@""];
++            item.tag = hz;
++            item.target = self;
++        }
++    }
++    return self;
++}
++
++- (LQMenu)snapshot {
++    LQStartInput(); // Also retry after late driver registration, including on wake and menu open.
++    io_service_t service = _status.service;
++    CFMutableDictionaryRef values = NULL;
++    if (service) IORegistryEntryCreateCFProperties(service, &values, kCFAllocatorDefault, 0);
++    NSDictionary *status = CFBridgingRelease(values);
++    CGDisplayModeRef display = CGDisplayCopyDisplayMode(CGMainDisplayID());
++    double desktop = display ? CGDisplayModeGetRefreshRate(display) : 0;
++    if (display) CFRelease(display);
++    return (LQMenu){
++        .mode = number(status[@"interaction-mode"]),
++        .effective = number(status[@"interaction-effective"]),
++        .hz = number(status[@"refresh-hz"]),
++        .switchable = number(status[@"refresh-switchable"]),
++        .pending = number(status[@"refresh-pending"]),
++        .desktopHz = desktop, .context = (__bridge void *)_status,
++        .write = writeProperty, .save = savePreference
++    };
++}
++
++- (BOOL)restorePreferences {
++    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
++    LQMenu before = self.snapshot;
++    int hz = number([prefs objectForKey:@LQ_HZ_PREF]);
++    if (!lqHz(hz)) hz = 60;
++    if (!lqRestore(before, number([prefs objectForKey:@LQ_MODE_PREF]), hz)) return NO;
++    if (before.pending || before.hz == hz) return YES;
++    // Only a trial we started from saved preferences can be confirmed here.
++    // A missing or mismatched desktop reading leaves the kernel watchdog in charge.
++    [_restoring invalidate];
++    __block int remaining = 50;
++    __weak LQInteractionMenu *weakMenu = self;
++    _restoring = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
++        LQInteractionMenu *menu = weakMenu;
++        if (!menu || CGDisplayIsAsleep(CGMainDisplayID())) { [timer invalidate]; return; }
++        LQMenu m = menu.snapshot;
++        if (m.pending != hz || --remaining <= 0 || lqConfirmRate(m, hz)) [timer invalidate];
++    }];
++    [NSRunLoop.mainRunLoop addTimer:_restoring forMode:NSRunLoopCommonModes];
++    return YES;
++}
++
++- (void)restore {
++    // One deferred attempt when the driver is still matching. No background polling.
++    if (![self restorePreferences]) {
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++            if (!CGDisplayIsAsleep(CGMainDisplayID())) [self restorePreferences];
++        });
++    }
++}
++
++// Both right-click and the popover's More button come through here.
++- (void)refresh {
++    LQMenu m = self.snapshot;
++    _modeItem.enabled = lqMode(m.mode);
++    _modeItem.title = _modeItem.enabled ? [NSString stringWithFormat:@"交互模式　%@（实际%@）", modeName(m.mode), modeName(m.effective)]
++                                        : @"交互模式　不可用";
++    for (NSMenuItem *item in _modeItem.submenu.itemArray)
++        item.state = item.tag == m.mode ? NSControlStateValueOn : NSControlStateValueOff;
++
++    NSString *note = @"";
++    if (m.pending > 0) note = @"（试用中）";
++    else if (m.desktopHz <= 0) note = @"（桌面读数未知）";
++    else if (!lqDesktopMatches(m, m.hz)) note = [NSString stringWithFormat:@"（桌面 %.1f Hz）", m.desktopHz];
++    else if (!lqCanSwitch(m)) note = @"（不可切换）";
++    _rateItem.title = m.hz > 0 ? [NSString stringWithFormat:@"刷新率　%d Hz%@", m.hz, note] : @"刷新率　不可用";
++    _rateItem.enabled = lqCanSwitch(m);
++    for (NSMenuItem *item in _rateItem.submenu.itemArray) {
++        item.state = item.tag == m.hz ? NSControlStateValueOn : NSControlStateValueOff;
++        item.enabled = item.tag != m.hz;
++    }
++}
++
++- (void)chooseMode:(NSMenuItem *)item {
++    if (!lqChooseMode(self.snapshot, (int)item.tag)) failed(@"驱动未接受交互模式，偏好未更改。");
++}
++
++- (void)tryRate:(NSMenuItem *)item {
++    [_restoring invalidate];
++    int hz = (int)item.tag;
++    NSAlert *alert = [[NSAlert alloc] init];
++    alert.messageText = [NSString stringWithFormat:@"保留 %d Hz 刷新率？", hz];
++    alert.informativeText = @"请检查画面和触控。试切后 15 秒内未确认，系统会自动恢复。";
++    [alert addButtonWithTitle:@"恢复原设置"];
++    NSButton *keep = [alert addButtonWithTitle:@"保留"];
++    [NSApp activate];
++    if (!lqTrial(self.snapshot, hz)) {
++        failed(@"暂时无法试切刷新率，偏好未更改。");
++        return;
++    }
++
++    // Only the driver owns the deadline. Stop the dialog when its trial ends, including after sleep.
++    keep.enabled = NO;
++    NSTimer *timer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *tick) {
++        (void)tick;
++        if (NSApp.modalWindow != alert.window) return;
++        LQMenu m = self.snapshot;
++        if (m.pending != hz) { [NSApp abortModal]; return; }
++        keep.enabled = m.hz == hz && lqDesktopMatches(m, hz);
++        keep.title = keep.enabled ? @"保留" : @"等待桌面切换";
++    }];
++    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
++    BOOL confirm = [alert runModal] == NSAlertSecondButtonReturn;
++    [timer invalidate];
++    LQMenu result = self.snapshot;
++    if (result.pending == hz && !lqFinishTrial(result, hz, confirm)) {
++        if (confirm) lqFinishTrial(self.snapshot, hz, false);
++        failed(@"未能完成试切，偏好未更改。系统将在超时后恢复。");
++    }
++}
++
++@end
+diff --git a/status/InteractionMenuTest.c b/status/InteractionMenuTest.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ac98a038b856c4f14661e61b28ba827b0ce4b84
+--- /dev/null
++++ b/status/InteractionMenuTest.c
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// cc -std=c11 -Wall -Wextra -Werror status/InteractionMenuTest.c -o menu-test
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "InteractionMenu.h"
++
++static int writes, saves, lastValue, savedValue;
++static const char *lastKey, *savedKey;
++static bool reject;
++
++static bool writeProperty(void *context, const char *key, int value) {
++    (void)context;
++    ++writes;
++    lastKey = key;
++    lastValue = value;
++    return !reject;
++}
++
++static void remember(const char *key, int value) {
++    ++saves;
++    savedKey = key;
++    savedValue = value;
++}
++
++int main(void) {
++    LQMenu menu = { .mode = 0, .effective = 5, .hz = 60, .switchable = 1,
++                    .write = writeProperty, .save = remember };
++    assert(lqChooseMode(menu, 1));
++    assert(writes == 1 && !strcmp(lastKey, "interaction-mode") && lastValue == 1);
++    assert(saves == 1 && !strcmp(savedKey, "LQInteractionMode") && savedValue == 1);
++    reject = true;
++    assert(!lqChooseMode(menu, 3) && writes == 2 && saves == 1);
++    assert(!lqChooseMode(menu, 4) && writes == 2 && saves == 1);
++    /* A trial is never a preference, even if it succeeds. */
++    writes = saves = 0;
++    reject = false;
++    menu.switchable = 0;
++    assert(!lqTrial(menu, 120) && !writes);
++    menu.switchable = 1;
++    assert(!lqTrial(menu, 90) && !lqTrial(menu, 60) && !writes);
++    assert(lqTrial(menu, 120) && writes == 1 && !saves);
++    assert(!strcmp(lastKey, "refresh-trial") && lastValue == 120);
++    menu.hz = menu.pending = 120;
++    assert(!lqTrial(menu, 60) && writes == 1);
++    assert(!lqFinishTrial(menu, 60, true) && writes == 1);
++    assert(lqFinishTrial(menu, 120, false) && writes == 2 && !saves);
++    assert(!strcmp(lastKey, "refresh-cancel") && lastValue == 1);
++    menu.pending = 0;  // timeout or cancellation
++    assert(!lqFinishTrial(menu, 120, true) && writes == 2 && !saves);
++    menu.pending = 120;
++    menu.desktopHz = 60;
++    assert(!lqFinishTrial(menu, 120, true) && writes == 2 && !saves);
++    menu.desktopHz = 0;
++    assert(!lqFinishTrial(menu, 120, true) && writes == 2 && !saves);
++    menu.desktopHz = 118.99;
++    assert(!lqFinishTrial(menu, 120, true) && writes == 2 && !saves);
++    menu.desktopHz = 119;
++    reject = true;
++    assert(!lqFinishTrial(menu, 120, true) && writes == 3 && !saves);
++    reject = false;
++    assert(lqFinishTrial(menu, 120, true) && writes == 4 && saves == 1);
++    assert(!strcmp(lastKey, "refresh-confirm") && lastValue == 120);
++    assert(!strcmp(savedKey, "LQConfirmedHz") && savedValue == 120);
++    /* First login, restart, wake, old driver, and a trial still in flight. */
++    writes = saves = 0;
++    menu.hz = 60;
++    menu.pending = 0;
++    assert(lqRestore(menu, -1, -1) && !writes && !saves);
++    menu.mode = 1;
++    assert(lqRestore(menu, 77, 90) && writes == 1 && !saves);
++    assert(!strcmp(lastKey, "interaction-mode") && lastValue == 0);
++    assert(lqRestore(menu, 1, 120) && writes == 2 && !saves);
++    assert(!strcmp(lastKey, "refresh-trial") && lastValue == 120);
++    menu.hz = 120;
++    assert(lqRestore(menu, 1, 120) && writes == 2 && !saves);
++    menu.pending = 120;
++    assert(lqRestore(menu, 1, 60) && writes == 2);
++    menu.pending = 0;
++    assert(lqRestore(menu, 1, 60) && writes == 3 && lastValue == 60);
++    menu.switchable = menu.mode = -1;
++    assert(!lqRestore(menu, 1, 60) && !lqChooseMode(menu, 1) && writes == 3 && !saves);
++    puts("MiPadTools menu: PASS");
++}
+diff --git a/userland/osk/TouchKeyboard.m b/userland/osk/TouchKeyboard.m
+index 205f5895ab6bac5d8b5aae3018d012704307abe4..ae3478ec997ce74efec5d22948f2b784bbe55be0 100644
+--- a/userland/osk/TouchKeyboard.m
++++ b/userland/osk/TouchKeyboard.m
+@@ -7,6 +7,7 @@
+ #import <AppKit/AppKit.h>
+ #import <Carbon/Carbon.h>
+ #import <InputMethodKit/InputMethodKit.h>
++#import <IOKit/IOKitLib.h>
+ #import <IOKit/hid/IOHIDKeys.h>
+ #import <IOKit/hidsystem/IOHIDUserDevice.h>
+ #import <QuartzCore/QuartzCore.h>
+@@ -37,6 +38,17 @@ static const CGFloat kLockBottom = 144, kLockButton = 56, kLockMargin = 24;
+ - (void)show;
+ @end
+ 
++// Re-evaluate on each transition. Never modify the system's visual preferences.
++static BOOL shortenSlide(void) {
++    io_service_t status = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("LiuqinStatus"));
++    if (!status) return NO;
++    CFTypeRef flag = IORegistryEntryCreateCFProperty(status, CFSTR("interaction-simplify"), kCFAllocatorDefault, 0);
++    IOObjectRelease(status);
++    BOOL busy = flag && CFGetTypeID(flag) == CFNumberGetTypeID() && [(__bridge NSNumber *)flag boolValue];
++    if (flag) CFRelease(flag);
++    return busy;
++}
++
+ static NSPanel *newPanel(NSWindowCollectionBehavior where) {
+     NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSZeroRect
+                                                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+@@ -599,6 +611,7 @@ static void drawSymbol(const char *name, CGFloat size, NSColor *ink, CGFloat x,
+     slide.fromValue = [layer animationForKey:@"slide"] ? [layer.presentationLayer valueForKeyPath:slide.keyPath] : @(shown ? away : there);
+     slide.toValue = @(shown ? there : away);
+     slide.duration = NSAnimationContext.currentContext.duration;
++    if (!onLock && slide.duration > 0.06 && shortenSlide()) slide.duration = 0.06;
+     slide.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+     slide.beginTime = [layer convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
+     slide.fillMode = kCAFillModeBoth;

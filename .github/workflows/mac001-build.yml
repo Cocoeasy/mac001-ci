@@ -1,13 +1,8 @@
-name: liuqin 8 GB pack
-run-name: liuqin 8+128 / 0.1.7 / ${{ inputs.phase }}
+name: liuqin interaction components
+run-name: liuqin 8 GB / 0.2.6 / interaction
 on:
   workflow_dispatch:
     inputs:
-      phase:
-        type: choice
-        description: Component to build
-        options: [linux, mac]
-        required: true
       recipient:
         type: string
         description: Public age recipient
@@ -18,14 +13,13 @@ concurrency:
   cancel-in-progress: false
 jobs:
   pack:
-    if: github.repository == 'Cocoeasy/mac001-ci' && github.ref == 'refs/heads/build/fang-8gb-ci' && github.actor_id == '160423590' && (inputs.phase == 'linux' || inputs.phase == 'mac')
+    if: github.repository == 'Cocoeasy/mac001-ci' && github.ref == 'refs/heads/build/liuqin-csot-interaction' && github.actor_id == '160423590' && github.triggering_actor == github.actor
     permissions:
       contents: write
-    runs-on: ${{ inputs.phase == 'mac' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: macos-26
     timeout-minutes: 350
     env:
       RECIPIENT: ${{ inputs.recipient }}
-      PHASE: ${{ inputs.phase }}
     steps:
       - name: Check hosted runner, recipient and pinned tools
         shell: bash
@@ -34,20 +28,14 @@ jobs:
           umask 077
           [[ '${{ runner.environment }}' == github-hosted && $RECIPIENT =~ ^age1[a-z0-9]{58}$ ]]
           sudo -n true
-          if [[ $PHASE == mac ]]; then
-            [[ $(uname -m) == arm64 ]]
-            export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
-            [[ -d "$DEVELOPER_DIR/Platforms/iPhoneOS.platform" ]]
-            xcodebuild -version
-            xcrun --sdk iphoneos --show-sdk-version
-            xcrun --sdk macosx --show-sdk-version
-            os=darwin-arm64
-            digest=4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
-          else
-            [[ $(uname -m) == x86_64 ]]
-            os=linux-amd64
-            digest=63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
-          fi
+          [[ $(uname -m) == arm64 ]]
+          export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
+          [[ -d "$DEVELOPER_DIR/Platforms/iPhoneOS.platform" ]]
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          os=darwin-arm64
+          digest=4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
           curl -fsSL --retry 3 --max-time 120 "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-$os.tar.gz" -o age.tar.gz
           echo "$digest  age.tar.gz" | shasum -a 256 -c -
           tar -xzf age.tar.gz age/age
@@ -56,17 +44,8 @@ jobs:
           git -C ci fetch --no-tags -q --depth 1 https://github.com/Cocoeasy/mac001-ci.git "$GITHUB_SHA"
           [[ $(git -C ci rev-parse FETCH_HEAD) == "$GITHUB_SHA" ]]
           git -C ci show "$GITHUB_SHA:fang-pack.py" > fang-pack.py
-          git -C ci show "$GITHUB_SHA:fang-linux.sh" > fang-linux.sh
-      - name: Build Linux with placeholder and seal
-        if: inputs.phase == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          bash fang-linux.sh
-          python3 -I -u fang-pack.py linux "$RECIPIENT"
-      - name: Build, validate and seal the 8 GB Tianma pack
-        if: inputs.phase == 'mac'
+          git -C ci show "$GITHUB_SHA:interaction-build.patch" > interaction-build.patch
+      - name: Build, verify and seal the seedless 8 GB payload
         shell: bash
         env:
           CI_HOST_TYPE: ${{ runner.environment }}
