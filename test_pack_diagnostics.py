@@ -69,6 +69,13 @@ class PackDiagnostics(unittest.TestCase):
         self.assertNotIn('unused-parameter', report)
         self.assertIn('calledprocesserror', report)
 
+    def test_warning_belongs_to_diagnostic_not_runner_output(self):
+        report = self.report('CI-PACK: kernel\n== kernel: archive-15-build-liuqin-gop-display-27\n'
+                             'flags: -Wimplicit-int-conversion\n'
+                             '/PRIVATE/TouchReload.h:32:58: error: PRIVATE [-Werror,-Wdeprecated-volatile]\n')
+        self.assertIn('TouchReload.h:32:58 [deprecated-volatile]', report)
+        self.assertNotIn('implicit-int-conversion', report)
+
     def test_failure_scope(self):
         report = self.report('CI-PACK: kernel\nTouchProbe.cpp:1:2: error: PRIVATE\n'
                              'CI-PACK: firmware EDK II\nerror 7000 PRIVATE\n' + 'noise\n' * 50)

@@ -157,7 +157,7 @@ KERNEL_SIGNALS = ('undefined symbols', 'duplicate symbol', 'symbol(s) not found'
                   'unused-function', 'unused-variable', 'unused-parameter', 'unused-const-variable',
                   'implicit-function-declaration', 'implicit-int-conversion', 'sign-compare',
                   'missing-field-initializers', 'inconsistent-missing-override', 'deprecated-declarations',
-                  'uninitialized', 'vtable', 'discriminator', 'timeoutexpired', 'fatal error:', ': error:')
+                  'uninitialized', 'deprecated-volatile', 'vtable', 'discriminator', 'timeoutexpired', 'fatal error:', ': error:')
 
 
 def report_positions(log, start, kernel):
@@ -175,7 +175,11 @@ def report_positions(log, start, kernel):
         if b'error:' in line and len(hits) < 12:
             match = re.search(rb'(?:^|/)([A-Za-z0-9]+\.[a-z]+):([0-9]{1,6}:[0-9]{1,6}): (?:fatal )?error:', line)
             if match and match[1] in PUBLIC_SOURCES:
-                hits[(match[1] + b':' + match[2]).decode('ascii')] = None
+                location = (match[1] + b':' + match[2]).decode('ascii')
+                warning = re.search(rb'\[(?:-Werror,)?-W([a-z0-9-]+)\]', line)
+                if warning and warning[1].decode('ascii') in KERNEL_SIGNALS:
+                    location += ' [' + warning[1].decode('ascii') + ']'
+                hits[location] = None
         if not kernel:
             continue
         if line.lstrip().startswith(b'File "') and len(frames) < 6:
@@ -186,7 +190,7 @@ def report_positions(log, start, kernel):
             for name in re.findall(rb'''(?:/|['"])([A-Za-z0-9]+\.(?:cpp|c|h|m))['"]''', line):
                 if name in PUBLIC_SOURCES and len(inputs) < 4:
                     inputs[name.decode('ascii')] = None
-        if b'CalledProcessError:' in line or line.startswith(b'+ '):
+        if b'CalledProcessError:' in line or line.startswith(b'+ ') or (b'-W' in line and b'error:' not in line):
             continue
         lower = line.lower()
         for signal_name in KERNEL_SIGNALS:

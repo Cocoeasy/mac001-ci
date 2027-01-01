@@ -6,9 +6,9 @@
     "features": []
   },
   "daily": {
-    "source_commit": "78fd3202cb0aa41ff286deaf263d86912241a386",
-    "source_tree": "7d9631dac7da5e2e040639fb8e9a227fae4c1a02",
-    "patch_sha256": "6142c5d30372f8d45523918fca1820c2afe07967d0f9db4284baf62b5c3d6a30",
+    "source_commit": "fb31456a1467473dd3fabd53f2ce233c567eaafa",
+    "source_tree": "4f28ccb62c1ba31a5a7e6ce4c03f354fb03c547f",
+    "patch_sha256": "1d187606d695362b9f496c439fb7a39119e03235c650554aae68280c659abad1",
     "features": ["D01", "D02", "D03", "D05", "D06", "D09", "L01", "L02", "L03", "L04", "L05"]
   }
 }
