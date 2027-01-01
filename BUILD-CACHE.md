@@ -5,10 +5,10 @@
 ## 绑定源码
 
 1. 在 CI 根目录放 `base.patch` 和 `daily.patch`，各自从官方 `521019d6c244082653b61a24c4ecaab3224fbc78` 生成完整的 `git diff --binary --full-index`。保留 LF 原字节。两版都要包含 991 MiB、8 GB 华星 `touch-fw=0`、72 GiB 模板及配套 `check-liuqin.py` 检查。基础版仅接受 `fang-pack.py` 的 `BASE_FILES` 路径。旧 `interaction-build.patch` 不参与构建。
-2. 在 `profiles.json` 填两份补丁各自的 64 位小写 `patch_sha256`。基础版 `source_commit` 保持 `9780746` 完整提交，`features` 留空。两版均锁定 `source_tree`（对应提交的 Git 树）；构建在修改临时脚本前比较树，离线接收再次比较。日用版填写实际 40 位小写提交及 `D01 D02 D03 D05 D06 D09 L01 L02 L03 L04 L05`。编号仅表示构建路径包含该项，不代表已启用或实测。L02 默认关，D04 保留上游；D07/08/10/11 不进本次运行时。日用任务额外跑 FPC1264 的 Mac 主机模拟检查，不构建认证服务。
+2. 在 `profiles.json` 填两份补丁各自的 64 位小写 `patch_sha256`。基础版 `source_commit` 保持 `9780746` 完整提交，`features` 留空。两版均锁定 `source_tree`（对应提交的 Git 树）；构建在修改临时脚本前比较树，离线接收再次比较。日用版填写实际 40 位小写提交及 `D01 D02 D03 D05 D06 D09 L01 L02 L03 L04 L05`。编号仅表示构建路径包含该项，不代表已启用或实测。L02 在日用版固定开启，D04 保留上游；D07/08/10/11 不进本次运行时。日用任务额外跑 FPC1264 的 Mac 主机模拟检查，不构建认证服务。
 3. 本地分别执行 `py -3.13 -B -X utf8 fang-pack.py verify base` 和 `py -3.13 -B -X utf8 fang-pack.py verify daily` 检查绑定。空值、错配和两版摘要相同都会阻止相应构建。正式打包还需逐份通过 `git apply --index --whitespace=error`、原生预检和产物检查。
 
-本地接收须单独核对受信构建日志中的 `Plaintext ZIP SHA256` 与 `Sealed SHA256`，两者不可混用。加密包仍仅含 `volume.bin`、`firmware.fd` 和 `record.json`。接收端要核对 `profile`、`version`、`device_revision`、`source_commit`、`source_tree`（应用补丁后、CI 临时改写前）、`patch_sha256`、`ci_commit`、`features` 及产物摘要。蓝牙兼容默认关闭，`standard_le_length` 为 `false`。CI 只使用占位设备号和临时模板，原机种子、身份和恢复入口需在独立的本地封装阶段核验。
+本地接收须单独核对受信构建日志中的 `Plaintext ZIP SHA256` 与 `Sealed SHA256`，两者不可混用。加密包仍仅含 `volume.bin`、`firmware.fd` 和 `record.json`。接收端要核对 `profile`、`version`、`device_revision`、`source_commit`、`source_tree`（应用补丁后、CI 临时改写前）、`patch_sha256`、`ci_commit`、`features` 及产物摘要。OMR143 兼容影响所有 BLE 连接。回执中 `standard_le_length` 日用版必须为 `true`、基础版必须为 `false`；仅基础版允许原始组件报告省略该字段。CI 只使用占位设备号和临时模板，原机种子、身份和恢复入口需在独立的本地封装阶段核验。
 
 ## 缓存与复验
 

@@ -388,6 +388,7 @@ def build(parent, recipient, profile):
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'DEVELOPER_DIR')}
     os.environ.clear()
     os.environ.update(env, LANG='en_US.UTF-8', LIUQIN_RAM_GB='8', UNIXNU_PAGE_SIZE='16384',
+                      QBT_MACOS_STANDARD_LE_LENGTH='1' if profile == 'daily' else '0',
                       UNIXNU_IPSW_JOBS=JOBS, GIT_TERMINAL_PROMPT='0', CARGO_BUILD_JOBS=JOBS)
     stage('init', 0, 'git', 'init', '-q', 'device')
     stage('fetch', 1, 'git', '-C', 'device', 'fetch', '--depth=1', '--no-tags', SOURCE, DEVICE)

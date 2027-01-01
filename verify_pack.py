@@ -115,10 +115,11 @@ def export(profile):
                 board_sha256=digest(merged), lock_sha256=digest(DEVICE / 'unixnu.lock'))
     check_archive(info, profile)
     bluetooth = json.loads((RUNTIME / 'bluetooth-service.json').read_bytes())
-    # Upstream lacks the optional flag. A component that reports it must report false.
-    require(bluetooth.get('standard_le_length', False) is False and bluetooth['built'] is True and
+    # Only the upstream base component may omit the policy field.
+    standard_le_length = bluetooth.get('standard_le_length', False)
+    require(standard_le_length is (profile == 'daily') and bluetooth['built'] is True and
             bluetooth['target'] == 'arm64e-apple-macos27.0', 'Unexpected macOS Bluetooth policy')
-    info['standard_le_length'] = False
+    info['standard_le_length'] = standard_le_length
     info['type0_sha256'] = bluetooth['files']['lib/QcaBTType0.dylib']['sha256']
     info['service_reports'] = {p.name: digest(p) for p in sorted(RUNTIME.glob('*-service.json'))}
     p = m['payload']
