@@ -17,7 +17,7 @@ CORE = '733ec93c4b6e41e9b08eef71c7062a9f4758418f'
 UEFI = 'f8cd5789f33614fabee0901fbb512b050efbaa58'
 SOURCE = 'https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos.git'
 VERSION = '0.4.10'
-PATCH = '786feb1b751c9ef640512668e4231aaffb9148d6c623088cbb6b55c23f38de99'
+PATCH = 'd9bc27da9d1ff6cfa1dd63ffbc8fd48b6ed6ec8d8b3bbf2149bae2c3671ebadb'
 JOBS = '3'
 RESERVE = 8  # GiB, in addition to the estimated next allocation
 
@@ -239,7 +239,7 @@ def file_hash(path):
     return digest.hexdigest()
 
 
-PACK_PATHS = {'volume.bin', 'record.json'}
+PACK_PATHS = {'volume.bin', 'record.json', 'firmware.fd'}
 
 
 def export_volume():
@@ -248,17 +248,29 @@ def export_volume():
 import json, runpy
 from pathlib import Path
 m = runpy.run_path('device/scripts/make-installer-pack.py')
-info, volume, _ = m['build_of'](Path('pack/base'), Path('pack/seed'))
+info, volume, parts = m['build_of'](Path('pack/base'), Path('pack/seed'))
+verify = runpy.run_path('device/scripts/verify_liuqin_fd.py')
+fd = parts['front.bin'][336:]
+info['firmware_sha256'] = verify['verify_fd'](fd)
+info['memory_map_sha256'] = verify['TABLE_SHA256']
+info['low_ddr_mib'] = 991
+runtime = Path('UniXNU/out/liuqin/macos-27.3-26C5035r/liuqin_macos/runtime')
+bluetooth = json.loads((runtime / 'bluetooth-service.json').read_bytes())
+if bluetooth.get('standard_le_length') is not True:
+    raise SystemExit('Missing macOS Bluetooth compatibility flag')
+info['standard_le_length'] = True
+info['type0_sha256'] = bluetooth['files']['lib/QcaBTType0.dylib']['sha256']
 p = m['payload']
 f = p.Fat(volume)
 args = info['kernel_args'].split()
 if (f.read(p.SEED) or p.number_of(f.read(p.TREE)) != 2 or len(volume) != 256 * 2**20 or
-    'gpu-turnip=1' not in args or [a for a in args if a.startswith('touch-fw=')] != ['touch-fw=1'] or
+    'memory-outside=0' in args or 'gpu-turnip=1' not in args or [a for a in args if a.startswith('touch-fw=')] != ['touch-fw=1'] or
     not info['gpu_addon_sha256'] or not info['trust_cache_sha256']):
     raise SystemExit('Unexpected 8GB payload')
 info['seedless_sha256'] = m['sha'](volume)
 out = Path('export')
 out.mkdir()
+(out / 'firmware.fd').write_bytes(fd)
 (out / 'volume.bin').write_bytes(volume)
 (out / 'record.json').write_text(json.dumps(info))
 ''')
@@ -273,6 +285,9 @@ def seal(folder, target, age, recipient, names):
     volume, record = entries['volume.bin'], entries['record.json']
     require(volume.stat().st_size == 256 * 2**20 and 0 < record.stat().st_size < 16384 and
             json.loads(record.read_bytes())['seedless_sha256'] == file_hash(volume), 'Invalid payload')
+    firmware = entries['firmware.fd']
+    require(firmware.stat().st_size == 3 << 20 and
+            json.loads(record.read_bytes())['firmware_sha256'] == file_hash(firmware), 'Invalid 8 GB firmware')
     with tempfile.TemporaryFile() as spool:
         with zipfile.ZipFile(spool, 'w') as archive:
             for name in sorted(names):
@@ -309,7 +324,7 @@ def build(parent, recipient):
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'DEVELOPER_DIR')}
     os.environ.clear()
     os.environ.update(env, LANG='en_US.UTF-8', LIUQIN_RAM_GB='8', UNIXNU_PAGE_SIZE='16384',
-                      UNIXNU_IPSW_JOBS=JOBS, GIT_TERMINAL_PROMPT='0', CARGO_BUILD_JOBS=JOBS)
+                      QBT_MACOS_STANDARD_LE_LENGTH='1', UNIXNU_IPSW_JOBS=JOBS, GIT_TERMINAL_PROMPT='0', CARGO_BUILD_JOBS=JOBS)
     stage('init', 0, 'git', 'init', '-q', 'device')
     stage('fetch', 1, 'git', '-C', 'device', 'fetch', '--depth=1', '--no-tags', SOURCE, DEVICE)
     stage('checkout', 1, 'git', '-C', 'device', 'checkout', '-q', '--detach', 'FETCH_HEAD')
@@ -329,6 +344,7 @@ def build(parent, recipient):
     command = ['/bin/bash', driver]
     prepare_mtools(parent)
     stage('tools', 6, *command, 'tools')
+    stage('low DDR', 0, 'tools/env/bin/python3', '-I', '-B', scripts / 'check-low-memory.py')
     stage('sources', 8, *command, 'sources')
     revision('UniXNU', CORE)
     revision('uefi-sheng', UEFI)
@@ -355,7 +371,11 @@ def build(parent, recipient):
     stage('variant check', 0, 'tools/env/bin/python3', '-I', '-c', '''
 import tomllib
 from pathlib import Path
-board = tomllib.loads(Path('device/build/liuqin-device-8gb/board.toml').read_text())
+overlay = Path('device/build/liuqin-device-8gb')
+board = tomllib.loads((overlay / 'board.toml').read_text())
+compiled = overlay / 'firmware/Platforms/Xiaomi/liuqinPkg/Library/MemoryMapLib/MemoryMapLib.c'
+if compiled.read_bytes() != Path('device/variants/8gb/MemoryMapLib.c').read_bytes():
+    raise SystemExit('Wrong 8 GB firmware overlay')
 if not (board['firmware']['defines']['LIUQIN_RAM_GB'] == '8' and
         board['userdata']['last_lba'] == 30491642 and
         board['payload']['runtime']['data_gib'] == 80 and
