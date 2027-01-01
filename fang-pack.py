@@ -126,6 +126,82 @@ def prepare_firmware(device, uefi):
     require(source.read_bytes() == dest.read_bytes(), 'Unexpected UEFI configuration')
 
 
+# Only reviewed public filenames and fixed signal names may leave the runner.
+PUBLIC_SOURCES = set(b'''
+    CpuFreqProbe.cpp CpuLevelPolicy.h InteractionControl.h InteractionInput.h InteractionInput.m
+    InteractionMenu.m InteractionMenu.h InteractionMenuTest.c ThermalProbe.cpp TouchProbe.cpp
+    LoginFirst.c LoginFirst.m PongAdrenoPlatform.cpp GopFramebuffer.cpp LiuqinRefresh.cpp
+    LiuqinRefresh.c LiuqinRefresh.m NativeHidInput.cpp AdspProbe.cpp AppleARMBacklight.cpp
+    BootDiagExport.c ButtonProbe.cpp HidInputProbe.cpp LegacyDisplayProbe.cpp LidClamshell.h
+    LiuqinAppsSmmu.c LiuqinAppsSmmu.h LiuqinKeyboard.cpp LiuqinPanelRate.cpp LiuqinPenService.cpp
+    LiuqinPenTracker.h LiuqinSleep.cpp LiuqinStatus.cpp PenChargeDecode.h ShengBattery.cpp
+    ShengBattmgr.c ShengBattmgr.h TouchReload.h AbsentProbes.cpp AbsentProbes.c IOHIDEventService.h
+    LiuqinStatus.h ThermalProbe.h IOLLEvent.h IOHIDParameter.h TargetConditionals.h IOHIDDevice.h
+    IOHIDEvent.h IOHIDEventTypes.h IOHIDUsageTables.h IOHIDKeys.h LegacyDisplaySupport27.cpp
+    NativeLegacyDisplay.cpp BacklightProbe.cpp KeyboardCover.cpp BluetoothProbe.cpp AudioProbe.cpp
+'''.split())
+ARCHIVES = b'''
+    build-corecrypto-14 build-libpthread-kernel build-sheng-source-storage
+    fetch-liuqin-adreno-firmware build-liuqin-adreno-kits build-adreno740-accelerator
+    build-liuqin-ath11k build-liuqin-gop-display-27 build-fileset-release-reference
+'''.split()
+KERNEL_STEPS = {b'XNU': 'XNU', b'final XNU': 'final XNU',
+                b'bootstrap pass for compile records and kernel headers': 'bootstrap',
+                b'prepare storage headers': 'storage headers'}
+for component in ('ArmDTPlatform', 'ArmCpu', 'ShengUfs', 'RamBlock', 'AppleKeyStoreState'):
+    KERNEL_STEPS[b'component-' + component.encode()] = component
+KERNEL_SIGNALS = ('undefined symbols', 'duplicate symbol', 'symbol(s) not found', 'file not found',
+                  'no such file', 'no member named', 'undeclared identifier', 'unknown type name',
+                  'no matching function', 'cannot initialize', 'incompatible', 'redefinition',
+                  'conflicting types', 'ambiguous', 'expected expression', 'static assertion failed',
+                  'unused-function', 'unused-variable', 'unused-parameter', 'unused-const-variable',
+                  'implicit-function-declaration', 'implicit-int-conversion', 'sign-compare',
+                  'missing-field-initializers', 'inconsistent-missing-override', 'deprecated-declarations',
+                  'uninitialized', 'vtable', 'discriminator', 'timeoutexpired', 'fatal error:', ': error:')
+
+
+def report_positions(log, start, kernel):
+    # UniXNU can deliberately fail its bootstrap link. Keep only the final substep.
+    log.seek(start)
+    step, hits, frames, signals, inputs = None, {}, {}, {}, {}
+    while line := log.readline(65536):
+        if kernel and line.startswith(b'== kernel: '):
+            label = line[len(b'== kernel: '):].strip()
+            step = KERNEL_STEPS.get(label, 'other')
+            archive = re.fullmatch(rb'archive-[0-9]{2}-([a-z0-9-]+)', label)
+            if archive and archive[1] in ARCHIVES:
+                step = label.decode('ascii')
+            continue
+        if b'error:' in line and len(hits) < 12:
+            match = re.search(rb'(?:^|/)([A-Za-z0-9]+\.[a-z]+):([0-9]{1,6}:[0-9]{1,6}): (?:fatal )?error:', line)
+            if match and match[1] in PUBLIC_SOURCES:
+                hits[(match[1] + b':' + match[2]).decode('ascii')] = None
+        if not kernel:
+            continue
+        if line.lstrip().startswith(b'File "') and len(frames) < 6:
+            frame = re.match(rb'\s*File "(?:[^"\n]*/)?([a-z0-9-]+)\.py", line ([0-9]{1,6})\b', line)
+            if frame and frame[1] in ARCHIVES:
+                frames[(frame[1] + b'.py:' + frame[2]).decode('ascii')] = None
+        if b'CalledProcessError:' in line or b'file not found' in line:
+            for name in re.findall(rb'''(?:/|['"])([A-Za-z0-9]+\.(?:cpp|c|h|m))['"]''', line):
+                if name in PUBLIC_SOURCES and len(inputs) < 4:
+                    inputs[name.decode('ascii')] = None
+        if b'CalledProcessError:' in line or line.startswith(b'+ '):
+            continue
+        lower = line.lower()
+        for signal_name in KERNEL_SIGNALS:
+            if signal_name.encode() in lower:
+                signals[signal_name] = None
+    if step:
+        print('Mac pack: kernel step: ' + step)
+    for position in (*hits, *frames):
+        print('Mac pack: location: ' + position)
+    if inputs:
+        print('Mac pack: known inputs: ' + ', '.join(inputs))
+    if signals:
+        print('Mac pack: kernel signals: ' + ', '.join(signals))
+
+
 def diagnose(log, pack=False):
     # Never copy raw output, command arguments, paths or exception text to Actions.
     end = log.tell()
@@ -133,10 +209,15 @@ def diagnose(log, pack=False):
     if pack:
         log.seek(0)
         while line := log.readline(65536):
+            # Bootstrap can fail at link time by design. Exclude it from both
+            # the source locations and the generic tail once a later step starts.
+            if part == 'kernel' and line.startswith(b'== kernel: '):
+                start = log.tell() - len(line)
             marker = MARKERS.get(line.strip())
             if marker:
                 start, part = log.tell(), marker
                 print('Mac pack: entered ' + part)
+    report_positions(log, start, part == 'kernel')
     log.seek(max(start, end - 131072))
     data = log.read().lower()
     if part.startswith('firmware'):
@@ -212,14 +293,6 @@ def stage(label, allocation, *cmd):
         print(f'{label}: exit {code}, {after:.2f} GiB free, sampled minimum {min(low, after):.2f}')
         if code:
             summary = diagnose(log, pack=label == 'Mac pack')
-            # Report line numbers only for known public source files.
-            log.seek(0)
-            seen = set()
-            for line in iter(lambda: log.readline(65536), b''):
-                match = re.search(rb'(CpuFreqProbe|LiuqinStatus|Interaction[A-Za-z]+|ThermalProbe|TouchProbe|LoginFirst|PongAdrenoPlatform|GopFramebuffer|LiuqinRefresh)\.(cpp|h|c|m):\d+:\d+: (fatal )?error:', line)
-                if match and len(seen) < 12 and match[0] not in seen:
-                    print(match[0].decode())
-                    seen.add(match[0])
             raise SystemExit(f'{label}: {summary}')
         require(after >= RESERVE, f'{label}: disk reserve reached')
 
@@ -378,6 +451,12 @@ def graphics(parent, command, enabled, expected_digest, provenance):
     return dict(gpu_cache_hit=hit, gpu_fingerprint=key.decode() if key else None)
 
 
+def instrument_kernel(recipe):
+    anchor = '    build_archives(ctx, env)\n'
+    require(recipe.count(anchor) == 1, 'Unexpected kernel recipe')
+    return recipe.replace(anchor, anchor + "    log('kernel: final XNU')\n")
+
+
 def build(parent, recipient, profile):
     # Only fixed public sources. The build does not need Actions credentials or files.
     patch, pin = profile_pin(parent, profile)
@@ -438,6 +517,8 @@ def build(parent, recipient, profile):
     stage('prepare tables', 13.50, *command, 'prepare_ci')
     cli = Path('UniXNU/scripts/unixnu/cli.py')
     cli.write_text(instrument(cli.read_text(), CORE_STEPS, python=True))
+    kernel = cli.with_name('kernel.py')
+    kernel.write_text(instrument_kernel(kernel.read_text()))
     driver.write_text(instrument(driver.read_text(), PACK_STEPS))
     stage('Mac pack', 10, *command, 'pack', VERSION)
     stage('seedless volume', 1, *verifier, 'export', profile)

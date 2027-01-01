@@ -10,6 +10,10 @@
 
 本地接收须单独核对受信构建日志中的 `Plaintext ZIP SHA256` 与 `Sealed SHA256`，两者不可混用。加密包仍仅含 `volume.bin`、`firmware.fd` 和 `record.json`。接收端要核对 `profile`、`version`、`device_revision`、`source_commit`、`source_tree`（应用补丁后、CI 临时改写前）、`patch_sha256`、`ci_commit`、`features` 及产物摘要。OMR143 兼容影响所有 BLE 连接。回执中 `standard_le_length` 日用版必须为 `true`、基础版必须为 `false`；仅基础版允许原始组件报告省略该字段。CI 只使用占位设备号和临时模板，原机种子、身份和恢复入口需在独立的本地封装阶段核验。
 
+## 失败诊断
+
+`Mac pack` 失败时按阶段定位；内核阶段从最后一个子步骤起提取固定错误类别、白名单源码行列（最多 12 处）、已知输入文件名（最多 4 个）及构建脚本栈位置（最多 6 处）。不输出原始日志、命令、完整路径、符号或异常文本，不上传失败日志。用 `py -3.13 -I -B -m unittest discover -p test_pack_diagnostics.py` 验证合成日志。
+
 ## 缓存与复验
 
 只影响带有这些步骤的下一次手动构建，不能给已经运行的任务补缓存。只在原测试分支和原账号的 GitHub 托管 arm64 Mac 上使用。第一次构建仍会从头编译，**完整构建和加密交付成功后**才保存新缓存。失败或取消的任务不写缓存。缓存恢复与保存失败不应阻断正常编译。
