@@ -45,6 +45,7 @@ jobs:
           [[ $(git -C ci rev-parse FETCH_HEAD) == "$GITHUB_SHA" ]]
           git -C ci show "$GITHUB_SHA:fang-pack.py" > fang-pack.py
           git -C ci show "$GITHUB_SHA:interaction-build.patch" > interaction-build.patch
+          git -C ci show "$GITHUB_SHA:vendor/mtools-4.0.49.tar.gz" > mtools-4.0.49.tar.gz
       - name: Build, verify and seal the seedless 8 GB payload
         shell: bash
         env:

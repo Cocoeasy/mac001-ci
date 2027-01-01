@@ -283,16 +283,14 @@ def seal(folder, target, age, recipient, names):
     print('Sealed SHA256:', file_hash(target))
 
 
-def prepare_mtools():
+def prepare_mtools(parent):
     # Finish this dependency before the parallel jobs start populating tools/env.
     # Use the upstream version and prefix; install-links builds the FAT commands
     # without depending on documentation generators. Keep the upstream PATH check.
     source = 'mtools-4.0.49'
-    archive = Path(source + '.tar.gz')
+    archive = parent / (source + '.tar.gz')
     prefix = Path('tools/mtools').resolve()
-    stage('mtools download', 1, '/usr/bin/curl', '-fsSL', '--retry', '4',
-          '--connect-timeout', '30', '--max-time', '120',
-          'https://ftp.gnu.org/gnu/mtools/' + archive.name, '-o', archive)
+    require(archive.is_file() and not archive.is_symlink(), 'Missing or unsafe mtools archive')
     require(file_hash(archive) == '10cd1111da87bf2400a380c1639a6cba8bfb937a24f9c51f5f88d393ae5f6f76',
             'mtools archive digest mismatch')
     stage('mtools extract', 1, '/usr/bin/tar', '-xzf', archive)
@@ -329,7 +327,7 @@ def build(parent, recipient):
     require(recipe.count(old) == 1, 'Unexpected seed recipe')
     prepare.write_text(recipe.replace(old, "['sudo', '/usr/bin/env', 'PYTHONDONTWRITEBYTECODE=1', sys.executable,"))
     command = ['/bin/bash', driver]
-    prepare_mtools()
+    prepare_mtools(parent)
     stage('tools', 6, *command, 'tools')
     stage('sources', 8, *command, 'sources')
     revision('UniXNU', CORE)
