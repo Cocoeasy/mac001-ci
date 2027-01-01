@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import shutil
 import signal
 import subprocess
@@ -210,7 +211,13 @@ def adapt(text):
     change('"$W/work" --jobs 8', f'"$W/work" --jobs {JOBS}')
     change(' JOBS=8 ', f' JOBS={JOBS} ')
     change('UNIXNU_IPSW_JOBS=8 ', f'UNIXNU_IPSW_JOBS={JOBS} ', expected=2)
-    change('tools|sources|images|driver|system)', 'tools|sources|images|driver|prepare_ci|system)')
+    change('tools|sources|images|driver|system)', 'tools|sources|images|driver|prepare_ci|gpu_tools|system)')
+    change('\ndriver() {', '\ngpu_tools() {')
+    change('  PATH="$W/venv/bin:$PATH" python3', '''}
+driver() {
+  local W="$PROJ/turnip-metal"
+  gpu_tools
+  PATH="$W/venv/bin:$PATH" python3''')
     # Build a disposable boot through package(), no multi-RAM installer or userdata image.
     start = text.index('\npack() {')
     template = text.index('  mkdir -p "$P"', start)
@@ -319,8 +326,55 @@ def prepare_mtools(parent):
     run('verify mcopy', prefix / 'bin/mcopy', '-V')
 
 
+def graphics(parent, command, enabled, expected_digest):
+    cache = runpy.run_path(str(parent / 'gpu_cache.py'))
+    work = Path('turnip-metal/work')
+    bundle = work / 'TurnipMetal.bundle'
+    stage('graphics tools', 1, *command, 'gpu_tools')
+    require(not work.exists() and not work.is_symlink(), 'Unexpected graphics work directory')
+    key = None
+    hit = False
+    if enabled:
+        try:
+            key = cache['fingerprint'](command[-1])
+            with tempfile.TemporaryDirectory(dir=work.parent) as tmp:
+                candidate = Path(tmp) / bundle.name
+                if (expected_digest and cache['restore'](parent / 'gpu-in.zip', key, candidate, expected_digest)
+                        and cache['signed'](candidate)):
+                    work.mkdir()
+                    candidate.rename(bundle)
+                    hit = True
+                    print('GPU cache: verified hit')
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError, zipfile.BadZipFile):
+            print('GPU cache: invalid or unavailable')
+    if not hit:
+        if work.exists():
+            work.rmdir()
+        print('GPU cache: building from source')
+        with tempfile.TemporaryDirectory(dir='.') as tmp:
+            scratch = Path(tmp).resolve()
+            work.symlink_to(scratch, target_is_directory=True)
+            pins = cache['llvm_inputs'](parent, scratch)
+            stage('graphics', 10, *command, 'driver')
+            work.unlink()
+            work.mkdir()
+            (scratch / bundle.name).rename(bundle)
+            try:
+                cache['save_llvm'](parent, scratch, pins)
+            except OSError:
+                print('LLVM cache: save skipped')
+    stage('driver verification', 0, 'codesign', '--verify', '--strict', bundle)
+    if key and not hit:
+        try:
+            cache['save'](parent / 'gpu-new.zip', key, bundle)
+        except (OSError, ValueError, zipfile.BadZipFile):
+            print('GPU cache: save skipped')
+
+
 def build(parent, recipient):
     # Only fixed public sources. The build does not need Actions credentials or files.
+    cache_enabled = os.environ.get('GPU_CACHE_ENABLED') == 'true'
+    cache_digest = os.environ.get('GPU_CACHE_DIGEST')
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'DEVELOPER_DIR')}
     os.environ.clear()
     os.environ.update(env, LANG='en_US.UTF-8', LIUQIN_RAM_GB='8', UNIXNU_PAGE_SIZE='16384',
@@ -352,16 +406,7 @@ def build(parent, recipient):
     fw = Path('UniXNU/scripts/unixnu/firmware.py')
     fw.write_text(instrument('import sys\n' + fw.read_text(), FW_STEPS, python=True))
     # Build before downloading large images. Only the signed bundle is used later.
-    with tempfile.TemporaryDirectory(dir='.') as tmp:
-        work = Path('turnip-metal/work')
-        scratch = Path(tmp).resolve()
-        work.parent.mkdir()
-        work.symlink_to(scratch, target_is_directory=True)
-        stage('graphics', 10, *command, 'driver')
-        work.unlink()
-        work.mkdir()
-        (scratch / 'TurnipMetal.bundle').rename(work / 'TurnipMetal.bundle')
-    stage('driver verification', 0, 'codesign', '--verify', '--strict', work / 'TurnipMetal.bundle')
+    graphics(parent, command, cache_enabled, cache_digest)
     stage('images', 30, *command, 'images')
     stage('prepare tables', 13.50, *command, 'prepare_ci')
     cli = Path('UniXNU/scripts/unixnu/cli.py')

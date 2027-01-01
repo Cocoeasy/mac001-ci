@@ -44,12 +44,40 @@ jobs:
           git -C ci fetch --no-tags -q --depth 1 https://github.com/Cocoeasy/mac001-ci.git "$GITHUB_SHA"
           [[ $(git -C ci rev-parse FETCH_HEAD) == "$GITHUB_SHA" ]]
           git -C ci show "$GITHUB_SHA:fang-pack.py" > fang-pack.py
+          git -C ci show "$GITHUB_SHA:gpu_cache.py" > gpu_cache.py
+          git -C ci show "$GITHUB_SHA:gpu-seal.cjs" > gpu-seal.cjs
           git -C ci show "$GITHUB_SHA:interaction-build.patch" > interaction-build.patch
           git -C ci show "$GITHUB_SHA:vendor/mtools-4.0.49.tar.gz" > mtools-4.0.49.tar.gz
+      # Cache keys locate candidates only. Validate actual inputs and signatures in the build.
+      - name: Restore encrypted graphics candidate
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: gpu-cache.bin
+          key: liuqin-metal-v1-arm64-xcode26.6-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: liuqin-metal-v1-arm64-xcode26.6-
+      - name: Authenticate graphics candidate
+        id: gpu
+        continue-on-error: true
+        env:
+          LIUQIN_GPU_CACHE_KEY: ${{ secrets.LIUQIN_GPU_CACHE_KEY }}
+        run: node gpu-seal.cjs open
+      - name: Restore public LLVM downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            llvm-public/llvm.tar.xz
+            llvm-public/cmake.tar.xz
+            llvm-public/third-party.tar.xz
+          key: liuqin-llvm-v1-21.1.8-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: liuqin-llvm-v1-21.1.8-
       - name: Build, verify and seal the seedless 8 GB payload
         shell: bash
         env:
           CI_HOST_TYPE: ${{ runner.environment }}
+          GPU_CACHE_ENABLED: ${{ steps.gpu.outputs.enabled }}
+          GPU_CACHE_DIGEST: ${{ steps.gpu.outputs.digest }}
           DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
         run: |
           set -euo pipefail
@@ -72,3 +100,30 @@ jobs:
           [[ $remote == "sha256:$digest" ]]
           [[ $(gh api "$api/$id" --jq .draft) == true ]]
           echo 'Encrypted transfer verified'
+      - name: Encrypt newly compiled graphics only
+        id: seal_gpu
+        if: success() && steps.gpu.outputs.enabled == 'true'
+        continue-on-error: true
+        env:
+          LIUQIN_GPU_CACHE_KEY: ${{ secrets.LIUQIN_GPU_CACHE_KEY }}
+        run: node gpu-seal.cjs seal
+      - name: Remove local graphics staging files
+        if: always()
+        run: rm -f gpu-in.zip gpu-new.zip gpu-new.tmp gpu-cache.tmp
+      - name: Save authenticated graphics ciphertext
+        if: success() && steps.seal_gpu.outputs.sealed == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: gpu-cache.bin
+          key: liuqin-metal-v1-arm64-xcode26.6-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Save newly fetched public LLVM downloads
+        if: success() && hashFiles('llvm-ready') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: |
+            llvm-public/llvm.tar.xz
+            llvm-public/cmake.tar.xz
+            llvm-public/third-party.tar.xz
+          key: liuqin-llvm-v1-21.1.8-${{ github.run_id }}-${{ github.run_attempt }}
