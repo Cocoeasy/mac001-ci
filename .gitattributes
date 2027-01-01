@@ -1,0 +1,5 @@
+# Only these two byte-pinned unified diffs have space-prefixed context
+# (including empty lines and tabs). Check actual source whitespace when
+# applying to the official tree with git apply --whitespace=error.
+/base.patch -text -whitespace
+/daily.patch -text -whitespace

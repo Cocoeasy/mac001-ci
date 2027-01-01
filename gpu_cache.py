@@ -73,7 +73,7 @@ def save_llvm(parent, scratch, pins):
     (parent / 'llvm-ready').touch(exist_ok=False)
 
 
-def fingerprint(driver):
+def fingerprint(driver, provenance):
     # The Actions key locates candidates. The authenticated archive must match
     # the actual patched GPU sources and resolved tools, not just a branch name.
     h = hashlib.sha256()
@@ -81,7 +81,8 @@ def fingerprint(driver):
     def add(data):
         h.update(len(data).to_bytes(8, 'big') + data)
 
-    for cmd in (['xcodebuild', '-version'], ['xcrun', '--sdk', 'macosx', '--show-sdk-build-version'],
+    add(json.dumps(provenance, sort_keys=True, separators=(',', ':')).encode())
+    for cmd in (['xcodebuild', '-version'], ['xcrun', '--sdk', 'iphoneos', '--show-sdk-build-version'], ['xcrun', '--sdk', 'macosx', '--show-sdk-build-version'],
                 ['xcrun', 'clang', '--version'], ['sw_vers', '-buildVersion'], ['uname', '-m'],
                 ['turnip-metal/venv/bin/python3', '-m', 'pip', 'freeze', '--all']):
         add(subprocess.check_output(cmd, stderr=subprocess.DEVNULL))
@@ -94,8 +95,14 @@ def fingerprint(driver):
         if not isinstance(checksum, str) or len(checksum) != 64:
             raise ValueError('Missing tool checksum')
         add(checksum.encode())
-    paths = [Path(driver), Path('device/scripts/build-turnip-metal.py'), Path(__file__)]
-    for folder in ('device/userland/metal', 'device/drivers/LiuqinGpu'):
+    paths = [Path(driver), Path(__file__), Path(__file__).with_name('fang-pack.py')]
+    paths.extend(Path('device') / name for name in (
+        'scripts/build-turnip-metal.py', 'unixnu.lock', 'feeds.toml', 'board.toml',
+        'variants/8gb.toml', 'configs/liuqin_macos_defconfig'))
+    if not all(p.is_file() for p in paths):
+        raise ValueError('Incomplete build configuration')
+    for folder in ('device/userland/metal', 'device/drivers/LiuqinGpu', 'device/drivers/LiuqinAdreno',
+                   'device/patches'):
         if not Path(folder).is_dir():
             raise ValueError('Missing GPU inputs')
         paths.extend(sorted(Path(folder).rglob('*')))

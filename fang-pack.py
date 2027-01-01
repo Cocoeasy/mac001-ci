@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import shutil
 import signal
@@ -13,12 +14,18 @@ import tempfile
 import sys
 import zipfile
 
-DEVICE = '21513f916333f6a1feddbf3757500447907b264b'
+DEVICE = '521019d6c244082653b61a24c4ecaab3224fbc78'
 CORE = '733ec93c4b6e41e9b08eef71c7062a9f4758418f'
 UEFI = 'f8cd5789f33614fabee0901fbb512b050efbaa58'
 SOURCE = 'https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos.git'
-VERSION = '0.4.10'
-PATCH = 'd9bc27da9d1ff6cfa1dd63ffbc8fd48b6ed6ec8d8b3bbf2149bae2c3671ebadb'
+VERSION = '0.5.26'
+BASE = '9780746aa0b88f324f20cb281204a0500f458a3d'
+BASE_FILES = {
+    'README.md', 'docs/BUILD.md', 'porting.toml', 'scripts/check-low-memory.py',
+    'scripts/low_ddr.py', 'scripts/verify_liuqin_fd.py', 'variants/8gb/MemoryMapLib.c',
+    'scripts/check-liuqin.py', 'scripts/liuqin_variant.py', 'scripts/build-mac.sh',
+    'scripts/package.sh', 'variants/8gb.toml',
+}
 JOBS = '3'
 RESERVE = 8  # GiB, in addition to the estimated next allocation
 
@@ -26,6 +33,30 @@ RESERVE = 8  # GiB, in addition to the estimated next allocation
 def require(ok, message):
     if not ok:
         raise SystemExit(message)
+
+
+def profile_pin(parent, profile):
+    require(profile in ('base', 'daily'), 'Unknown build profile')
+    profiles = json.loads((parent / 'profiles.json').read_bytes())
+    require(set(profiles) == {'base', 'daily'}, 'Invalid profile manifest')
+    pin = profiles[profile]
+    require(set(pin) == {'source_commit', 'source_tree', 'patch_sha256', 'features'} and
+            re.fullmatch('[a-f0-9]{40}', pin['source_tree']) and
+            re.fullmatch('[a-f0-9]{40}', pin['source_commit']) and
+            re.fullmatch('[a-f0-9]{64}', pin['patch_sha256']) and
+            profiles['base']['patch_sha256'] != profiles['daily']['patch_sha256'],
+            'Missing or ambiguous source pins')
+    features = pin['features']
+    daily = 'D01 D02 D03 D05 D06 D09 L01 L02 L03 L04 L05'.split()
+    require(features == (daily if profile == 'daily' else []), 'Unexpected feature set')
+    if profile == 'base':
+        require(pin['source_commit'] == BASE and not features, 'Invalid base revision or features')
+    else:
+        require(pin['source_commit'] not in (BASE, DEVICE) and features, 'Daily source or features missing')
+    patch = parent / (profile + '.patch')
+    require(patch.is_file() and not patch.is_symlink() and patch.stat().st_size > 0 and
+            file_hash(patch) == pin['patch_sha256'], 'Missing or incorrect source patch')
+    return patch, pin
 
 
 def free():
@@ -182,7 +213,6 @@ def stage(label, allocation, *cmd):
         if code:
             summary = diagnose(log, pack=label == 'Mac pack')
             # Report line numbers only for known public source files.
-            import re
             log.seek(0)
             seen = set()
             for line in iter(lambda: log.readline(65536), b''):
@@ -249,56 +279,32 @@ def file_hash(path):
 PACK_PATHS = {'volume.bin', 'record.json', 'firmware.fd'}
 
 
-def export_volume():
-    # Upstream validates the temporary identity, payload and seed, and clears its clusters.
-    stage('seedless volume', 1, 'tools/env/bin/python3', '-I', '-B', '-c', '''
-import json, runpy
-from pathlib import Path
-m = runpy.run_path('device/scripts/make-installer-pack.py')
-info, volume, parts = m['build_of'](Path('pack/base'), Path('pack/seed'))
-verify = runpy.run_path('device/scripts/verify_liuqin_fd.py')
-fd = parts['front.bin'][336:]
-info['firmware_sha256'] = verify['verify_fd'](fd)
-info['memory_map_sha256'] = verify['TABLE_SHA256']
-info['low_ddr_mib'] = 991
-runtime = Path('UniXNU/out/liuqin/macos-27.3-26C5035r/liuqin_macos/runtime')
-bluetooth = json.loads((runtime / 'bluetooth-service.json').read_bytes())
-if bluetooth.get('standard_le_length') is not True:
-    raise SystemExit('Missing macOS Bluetooth compatibility flag')
-info['standard_le_length'] = True
-info['type0_sha256'] = bluetooth['files']['lib/QcaBTType0.dylib']['sha256']
-p = m['payload']
-f = p.Fat(volume)
-args = info['kernel_args'].split()
-if (f.read(p.SEED) or p.number_of(f.read(p.TREE)) != 2 or len(volume) != 256 * 2**20 or
-    'memory-outside=0' in args or 'gpu-turnip=1' not in args or [a for a in args if a.startswith('touch-fw=')] != ['touch-fw=1'] or
-    not info['gpu_addon_sha256'] or not info['trust_cache_sha256']):
-    raise SystemExit('Unexpected 8GB payload')
-info['seedless_sha256'] = m['sha'](volume)
-out = Path('export')
-out.mkdir()
-(out / 'firmware.fd').write_bytes(fd)
-(out / 'volume.bin').write_bytes(volume)
-(out / 'record.json').write_text(json.dumps(info))
-''')
-
-
-def seal(folder, target, age, recipient, names):
+def seal(folder, target, age, recipient, names, provenance):
     require(folder.resolve() == folder.absolute() and not folder.is_symlink(), 'Unsafe source path')
     entries = {p.relative_to(folder).as_posix(): p for p in folder.rglob('*')}
     require(set(entries) == names == PACK_PATHS, 'Unexpected export layout')
     for path in entries.values():
         require(not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1, 'Unsafe entry')
     volume, record = entries['volume.bin'], entries['record.json']
-    require(volume.stat().st_size == 256 * 2**20 and 0 < record.stat().st_size < 16384 and
-            json.loads(record.read_bytes())['seedless_sha256'] == file_hash(volume), 'Invalid payload')
+    require(volume.stat().st_size == 256 * 2**20 and 0 < record.stat().st_size < 16384, 'Invalid payload')
+    info = json.loads(record.read_bytes())
+    require(info['seedless_sha256'] == file_hash(volume), 'Payload digest mismatch')
+    info.update(provenance)
+    record.write_text(json.dumps(info, sort_keys=True, separators=(',', ':')))
+    require(record.stat().st_size < 16384, 'Receipt too large')
     firmware = entries['firmware.fd']
     require(firmware.stat().st_size == 3 << 20 and
-            json.loads(record.read_bytes())['firmware_sha256'] == file_hash(firmware), 'Invalid 8 GB firmware')
+            info['firmware_sha256'] == file_hash(firmware), 'Invalid 8 GB firmware')
     with tempfile.TemporaryFile() as spool:
         with zipfile.ZipFile(spool, 'w') as archive:
             for name in sorted(names):
                 archive.write(entries[name], name)
+        spool.seek(0)
+        # Transfer receipt covers the exact ZIP, separately from the age ciphertext.
+        plain = hashlib.sha256()
+        for chunk in iter(lambda: spool.read(1 << 20), b''):
+            plain.update(chunk)
+        print('Plaintext ZIP SHA256:', plain.hexdigest())
         spool.seek(0)
         with target.open('xb') as encrypted:
             subprocess.run([age, '-r', recipient], stdin=spool, stdout=encrypted, check=True)
@@ -326,7 +332,7 @@ def prepare_mtools(parent):
     run('verify mcopy', prefix / 'bin/mcopy', '-V')
 
 
-def graphics(parent, command, enabled, expected_digest):
+def graphics(parent, command, enabled, expected_digest, provenance):
     cache = runpy.run_path(str(parent / 'gpu_cache.py'))
     work = Path('turnip-metal/work')
     bundle = work / 'TurnipMetal.bundle'
@@ -336,7 +342,7 @@ def graphics(parent, command, enabled, expected_digest):
     hit = False
     if enabled:
         try:
-            key = cache['fingerprint'](command[-1])
+            key = cache['fingerprint'](command[-1], provenance)
             with tempfile.TemporaryDirectory(dir=work.parent) as tmp:
                 candidate = Path(tmp) / bundle.name
                 if (expected_digest and cache['restore'](parent / 'gpu-in.zip', key, candidate, expected_digest)
@@ -369,23 +375,37 @@ def graphics(parent, command, enabled, expected_digest):
             cache['save'](parent / 'gpu-new.zip', key, bundle)
         except (OSError, ValueError, zipfile.BadZipFile):
             print('GPU cache: save skipped')
+    return dict(gpu_cache_hit=hit, gpu_fingerprint=key.decode() if key else None)
 
 
-def build(parent, recipient):
+def build(parent, recipient, profile):
     # Only fixed public sources. The build does not need Actions credentials or files.
+    patch, pin = profile_pin(parent, profile)
+    ci_commit = os.environ['GITHUB_SHA']
+    require(re.fullmatch('[a-f0-9]{40}', ci_commit), 'Invalid CI revision')
     cache_enabled = os.environ.get('GPU_CACHE_ENABLED') == 'true'
     cache_digest = os.environ.get('GPU_CACHE_DIGEST')
     env = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'DEVELOPER_DIR')}
     os.environ.clear()
     os.environ.update(env, LANG='en_US.UTF-8', LIUQIN_RAM_GB='8', UNIXNU_PAGE_SIZE='16384',
-                      QBT_MACOS_STANDARD_LE_LENGTH='1', UNIXNU_IPSW_JOBS=JOBS, GIT_TERMINAL_PROMPT='0', CARGO_BUILD_JOBS=JOBS)
+                      UNIXNU_IPSW_JOBS=JOBS, GIT_TERMINAL_PROMPT='0', CARGO_BUILD_JOBS=JOBS)
     stage('init', 0, 'git', 'init', '-q', 'device')
     stage('fetch', 1, 'git', '-C', 'device', 'fetch', '--depth=1', '--no-tags', SOURCE, DEVICE)
     stage('checkout', 1, 'git', '-C', 'device', 'checkout', '-q', '--detach', 'FETCH_HEAD')
     revision('device', DEVICE)
-    patch = parent / 'interaction-build.patch'
-    require(file_hash(patch) == PATCH, 'Wrong source patch')
-    stage('interaction sources', 0, 'git', '-C', 'device', 'apply', '--index', '--whitespace=error', patch)
+    stage('profile sources', 0, 'git', '-C', 'device', 'apply', '--index', '--whitespace=error', patch)
+    def git(*args):
+        return subprocess.check_output(['git', '-C', 'device', *args], stderr=subprocess.DEVNULL).decode()
+    changed = set(git('diff', '--cached', '--no-renames', '--name-only', '-z', DEVICE).split('\0')[:-1])
+    require({'variants/8gb.toml', 'scripts/check-liuqin.py', 'variants/8gb/MemoryMapLib.c'} <= changed,
+            'Missing CSOT or memory adaptations')
+    if profile == 'base':
+        require(changed <= BASE_FILES, 'Non-base source in base patch')
+    else:
+        require(changed - BASE_FILES, 'No daily source changes')
+    require(git('write-tree').strip() == pin['source_tree'], 'Patched tree does not match reviewed source')
+    provenance = dict(pin, profile=profile, version=VERSION, device_revision=DEVICE,
+                      core_revision=CORE, uefi_revision=UEFI)
     scripts = Path('device/scripts')
     driver = scripts / 'build-ci.sh'
     driver.write_text(adapt((scripts / 'build-mac.sh').read_text()))
@@ -398,7 +418,13 @@ def build(parent, recipient):
     command = ['/bin/bash', driver]
     prepare_mtools(parent)
     stage('tools', 6, *command, 'tools')
+    verifier = ['tools/env/bin/python3', '-I', '-B', parent / 'verify_pack.py']
+    stage('source profile', 0, *verifier, 'source')
     stage('low DDR', 0, 'tools/env/bin/python3', '-I', '-B', scripts / 'check-low-memory.py')
+    if profile == 'daily':
+        # Synthetic host tests only. No device data, firmware or authentication services.
+        for suite in ('fingerprint', 'fingerprint-db', 'fingerprint-app'):
+            stage(suite + ' host', 0, 'tools/env/bin/python3', '-I', '-B', scripts / f'check-{suite}-host.py')
     stage('sources', 8, *command, 'sources')
     revision('UniXNU', CORE)
     revision('uefi-sheng', UEFI)
@@ -406,34 +432,24 @@ def build(parent, recipient):
     fw = Path('UniXNU/scripts/unixnu/firmware.py')
     fw.write_text(instrument('import sys\n' + fw.read_text(), FW_STEPS, python=True))
     # Build before downloading large images. Only the signed bundle is used later.
-    graphics(parent, command, cache_enabled, cache_digest)
+    gpu = graphics(parent, command, cache_enabled, cache_digest, provenance)
     stage('images', 30, *command, 'images')
     stage('prepare tables', 13.50, *command, 'prepare_ci')
     cli = Path('UniXNU/scripts/unixnu/cli.py')
     cli.write_text(instrument(cli.read_text(), CORE_STEPS, python=True))
     driver.write_text(instrument(driver.read_text(), PACK_STEPS))
     stage('Mac pack', 10, *command, 'pack', VERSION)
-    stage('variant check', 0, 'tools/env/bin/python3', '-I', '-c', '''
-import tomllib
-from pathlib import Path
-overlay = Path('device/build/liuqin-device-8gb')
-board = tomllib.loads((overlay / 'board.toml').read_text())
-compiled = overlay / 'firmware/Platforms/Xiaomi/liuqinPkg/Library/MemoryMapLib/MemoryMapLib.c'
-if compiled.read_bytes() != Path('device/variants/8gb/MemoryMapLib.c').read_bytes():
-    raise SystemExit('Wrong 8 GB firmware overlay')
-if not (board['firmware']['defines']['LIUQIN_RAM_GB'] == '8' and
-        board['userdata']['last_lba'] == 30491642 and
-        board['payload']['runtime']['data_gib'] == 80 and
-        board['payload']['adt']['owned_memory_size'] == '0x100000000'):
-    raise SystemExit(1)
-''')
-    export_volume()
-    seal(Path('export'), parent / 'sealed.age', parent / 'age/age', recipient, PACK_PATHS)
+    stage('seedless volume', 1, *verifier, 'export', profile)
+    seal(Path('export'), parent / 'sealed.age', parent / 'age/age', recipient, PACK_PATHS,
+         dict(provenance, ci_commit=ci_commit, **gpu))
 
 
 if __name__ == '__main__' and sys.argv[1:] == ['pins']:
     print(DEVICE, VERSION)
+elif __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == 'verify':
+    print(profile_pin(Path.cwd(), sys.argv[2])[1]['patch_sha256'])
 elif __name__ == '__main__':
+    require(len(sys.argv) == 3 and re.fullmatch('age1[a-z0-9]{58}', sys.argv[1]), 'Invalid build inputs')
     require(platform.system() == 'Darwin' and platform.machine() == 'arm64' and
             os.environ.get('GITHUB_ACTIONS') == 'true' and
             os.environ.get('CI_HOST_TYPE') == 'github-hosted', 'Requires a hosted arm64 Mac')
@@ -443,7 +459,7 @@ elif __name__ == '__main__':
         with tempfile.TemporaryDirectory(dir=parent) as project:
             try:
                 os.chdir(project)
-                build(parent, sys.argv[1] if len(sys.argv) == 2 else '')
+                build(parent, sys.argv[1], sys.argv[2])
             finally:
                 os.chdir(parent)
     except Exception as exc:

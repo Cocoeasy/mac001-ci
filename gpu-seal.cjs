@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const blob = 'gpu-cache.bin';
-const context = Buffer.from('mac001-ci:liuqin:turnip-metal:v1');
+const context = Buffer.from(`mac001-ci:liuqin:turnip-metal:v2:${process.env.PROFILE}`);
 const limit = 128 * 1024 * 1024;
 const output = name => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${name}=true\n`);
 function read(name, max) {
@@ -12,6 +12,7 @@ function read(name, max) {
   return fs.readFileSync(name);
 }
 function run() {
+  if (!['base', 'daily'].includes(process.env.PROFILE)) throw Error();
   const hex = process.env.LIUQIN_GPU_CACHE_KEY || '';
   if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
     console.log('GPU cache disabled: dedicated 32-byte key not configured');

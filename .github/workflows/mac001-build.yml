@@ -1,8 +1,14 @@
-name: liuqin interaction components
-run-name: liuqin 8 GB / 0.4.10 / interaction
+name: liuqin 0.5.26 components
+run-name: liuqin 8 GB / 0.5.26 / ${{ inputs.profile }}
 on:
   workflow_dispatch:
     inputs:
+      profile:
+        description: Source profile
+        type: choice
+        required: true
+        default: base
+        options: [base, daily, both]
       recipient:
         type: string
         description: Public age recipient
@@ -16,17 +22,27 @@ jobs:
     if: github.repository == 'Cocoeasy/mac001-ci' && github.ref == 'refs/heads/build/liuqin-csot-interaction' && github.actor_id == '160423590' && github.triggering_actor == github.actor
     permissions:
       contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        profile: ${{ fromJSON(inputs.profile == 'both' && '["base","daily"]' || inputs.profile == 'daily' && '["daily"]' || '["base"]') }}
     runs-on: macos-26
     timeout-minutes: 350
     env:
-      RECIPIENT: ${{ inputs.recipient }}
+      PROFILE: ${{ matrix.profile }}
+      REQUESTED: ${{ inputs.profile }}
     steps:
       - name: Check hosted runner, recipient and pinned tools
+        id: pins
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           [[ '${{ runner.environment }}' == github-hosted && $RECIPIENT =~ ^age1[a-z0-9]{58}$ ]]
+          [[ $PROFILE =~ ^(base|daily)$ && ( $REQUESTED == "$PROFILE" || $REQUESTED == both ) ]]
           sudo -n true
           [[ $(uname -m) == arm64 ]]
           export DEVELOPER_DIR=/Applications/Xcode_26.6.app/Contents/Developer
@@ -46,7 +62,12 @@ jobs:
           git -C ci show "$GITHUB_SHA:fang-pack.py" > fang-pack.py
           git -C ci show "$GITHUB_SHA:gpu_cache.py" > gpu_cache.py
           git -C ci show "$GITHUB_SHA:gpu-seal.cjs" > gpu-seal.cjs
-          git -C ci show "$GITHUB_SHA:interaction-build.patch" > interaction-build.patch
+          git -C ci show "$GITHUB_SHA:profiles.json" > profiles.json
+          git -C ci show "$GITHUB_SHA:verify_pack.py" > verify_pack.py
+          git -C ci show "$GITHUB_SHA:$PROFILE.patch" > "$PROFILE.patch"
+          patch=$(python3 -I -B fang-pack.py verify "$PROFILE")
+          [[ $patch =~ ^[0-9a-f]{64}$ ]]
+          echo "patch=$patch" >> "$GITHUB_OUTPUT"
           git -C ci show "$GITHUB_SHA:vendor/mtools-4.0.49.tar.gz" > mtools-4.0.49.tar.gz
       # Cache keys locate candidates only. Validate actual inputs and signatures in the build.
       - name: Restore encrypted graphics candidate
@@ -54,8 +75,8 @@ jobs:
         continue-on-error: true
         with:
           path: gpu-cache.bin
-          key: liuqin-metal-v1-arm64-xcode26.6-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: liuqin-metal-v1-arm64-xcode26.6-
+          key: liuqin-metal-v2-arm64-xcode26.6-${{ matrix.profile }}-${{ steps.pins.outputs.patch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: liuqin-metal-v2-arm64-xcode26.6-${{ matrix.profile }}-${{ steps.pins.outputs.patch }}-
       - name: Authenticate graphics candidate
         id: gpu
         continue-on-error: true
@@ -70,11 +91,12 @@ jobs:
             llvm-public/llvm.tar.xz
             llvm-public/cmake.tar.xz
             llvm-public/third-party.tar.xz
-          key: liuqin-llvm-v1-21.1.8-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: liuqin-llvm-v1-21.1.8-
+          key: liuqin-llvm-v1-21.1.8-b1d4815a7ca50c6f1c8188fb2c5a292c157b471614b7f171344e12505bc3c9ec-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: liuqin-llvm-v1-21.1.8-b1d4815a7ca50c6f1c8188fb2c5a292c157b471614b7f171344e12505bc3c9ec-
       - name: Build, verify and seal the seedless 8 GB payload
         shell: bash
         env:
+          RECIPIENT: ${{ inputs.recipient }}
           CI_HOST_TYPE: ${{ runner.environment }}
           GPU_CACHE_ENABLED: ${{ steps.gpu.outputs.enabled }}
           GPU_CACHE_DIGEST: ${{ steps.gpu.outputs.digest }}
@@ -82,7 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          python3 -I -u fang-pack.py "$RECIPIENT"
+          python3 -I -B -u fang-pack.py "$RECIPIENT" "$PROFILE"
       - name: Deliver only ciphertext to an unpublished draft
         shell: bash
         env:
@@ -91,7 +113,7 @@ jobs:
           set -euo pipefail
           [[ -s sealed.age && ! -L sealed.age ]]
           [[ $(head -c 21 sealed.age) == age-encryption.org/v1 ]]
-          tag="liuqin-transfer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="liuqin-transfer-0526-$PROFILE-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           api="repos/$GITHUB_REPOSITORY/releases"
           id=$(gh api -X POST "$api" -f tag_name="$tag" -f name="$tag" -f target_commitish="$GITHUB_SHA" -F draft=true --jq 'select(.draft == true) | .id')
           [[ $id =~ ^[0-9]+$ ]]
@@ -116,7 +138,7 @@ jobs:
         continue-on-error: true
         with:
           path: gpu-cache.bin
-          key: liuqin-metal-v1-arm64-xcode26.6-${{ github.run_id }}-${{ github.run_attempt }}
+          key: liuqin-metal-v2-arm64-xcode26.6-${{ matrix.profile }}-${{ steps.pins.outputs.patch }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Save newly fetched public LLVM downloads
         if: success() && hashFiles('llvm-ready') != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -126,4 +148,4 @@ jobs:
             llvm-public/llvm.tar.xz
             llvm-public/cmake.tar.xz
             llvm-public/third-party.tar.xz
-          key: liuqin-llvm-v1-21.1.8-${{ github.run_id }}-${{ github.run_attempt }}
+          key: liuqin-llvm-v1-21.1.8-b1d4815a7ca50c6f1c8188fb2c5a292c157b471614b7f171344e12505bc3c9ec-${{ github.run_id }}-${{ github.run_attempt }}

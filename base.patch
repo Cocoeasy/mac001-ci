@@ -1,0 +1,508 @@
+diff --git a/README.md b/README.md
+index d88add94bfc98ebeec25291808f90a0f651bc5a4..9d4f1a37337b01897923e7c9e4c73bba1bb75401 100644
+--- a/README.md
++++ b/README.md
+@@ -89,6 +89,10 @@
+ 
+ ## 支持的机型
+ 
++> **本地 8 GB + 128 GB 华星专用配置**：普通入口使用唯一 `touch-fw=0`，Data 规格 72 GiB。保留原数据和身份，禁止使用新建账户或抹除流程代替升级。下列官方记录不代表本地构建已实测。
++
++> **本地 8 GB 内存试验**：此分支在官方 0.5.26 上加入 [991 MiB 低位内存补丁](docs/BUILD.md#低位内存试验)。华星和天马共用这张表。991 MiB 是逐页探测前的候选量，未在本版实机验证。下表的启动记录及上文的 8 GB 外屏限制针对原版，不代表本补丁的结果。
++
+ 小米平板 6 Pro 有几种内存、存储和屏幕。安装程序在安装和更新之前会自己检测平板，有对应的版本才继续；没有就提示，什么都不写。
+ 
+ | 内存 | 存储 | 屏幕 | 状态 |
+diff --git a/docs/BUILD.md b/docs/BUILD.md
+index ab12820896f35fa6d9923fa769f29fda1fede2fc..52b525859008fe6dd20c5d77c47a8aa952c7131e 100644
+--- a/docs/BUILD.md
++++ b/docs/BUILD.md
+@@ -148,12 +148,20 @@ LIUQIN_RAM_GB=16 scripts/build-mac.sh pack 0.1.5
+ 
+ 后两条把 8 GB、16 GB 版本作为和 12 GB 版本的差别存进 `pack/0.1.5/memory-8/` 和 `memory-16/`，安装包每种大约多几 MB。只做第一条也可以，别的内存的平板会看到“没有适合这台平板的版本”。支持哪些机型写在 `installer.json` 的 `models` 里，平板检查更新时先看它再下载。
+ 
+-`LIUQIN_RAM_GB=8` 也能用在 `boot` 和 `system` 前面，做从 Mac 启动用的 8 GB + 128 GB 天马屏镜像；`scripts/package.sh` 的 `--ram 8gb` 是同一件事。它在 `build/liuqin-device-8gb` 生成一个临时设备目录，合并 `variants/8gb.toml`（`touch-fw=1`、128 GB `userdata`、`data_gib=80`、4 GiB owned window）和 `variants/8gb/MemoryMapLib.c`，默认文件不变。对应的检查用同一个环境变量：`LIUQIN_RAM_GB=8 python3 scripts/check-low-memory.py`。
++`LIUQIN_RAM_GB=8` 也能用在 `boot` 和 `system` 前面，做从 Mac 启动用的 8 GB + 128 GB 华星屏镜像；`scripts/package.sh` 的 `--ram 8gb` 是同一件事。它在 `build/liuqin-device-8gb` 生成一个临时设备目录，合并 `variants/8gb.toml`（`touch-fw=0`、128 GB `userdata`、`data_gib=72`、4 GiB owned window）和 `variants/8gb/MemoryMapLib.c`，默认文件不变。对应的检查用同一个环境变量：`LIUQIN_RAM_GB=8 python3 scripts/check-low-memory.py`。
+ 
+-8 GB 的内存表来自 [#6](https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos/pull/6)，跟着一台 8 GB 平板的 Bootloader 给出的内存节点走；[#10](https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos/pull/10) 的另一份没有采用。天马屏在安装时换固件的做法来自 [#8](https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos/pull/8)。这些都没有在项目自己的平板上试过。
++8 GB 的原版内存表来自 [#6](https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos/pull/6)，跟着一台 8 GB 平板的 Bootloader 给出的内存节点走；[#10](https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos/pull/10) 的另一份没有采用。天马屏在安装时换固件的做法来自 [#8](https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos/pull/8)。这些都没有在项目自己的平板上试过。
+ 
+ 8 GB 各种屏幕和存储容量共用一份内存表。在原有 8 MiB 预留之外，再保留 `[0x837C00000, 0x83AF00000)` 和 `[0x83B500000, 0x83D300000)`，少交给系统 81 MiB。一台 8 GB + 128 GB 华星屏平板在第一段的 `0x839700000` 发生异常，见[社区实测](../reports/ram-starts.md#8-gb-华星屏社区实测)。两段都要留：[#20](https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos/pull/20) 里读出的同一台平板的内存节点缺 `[0x839700000, 0x839D00000)` 和 `[0x83BB00000, 0x840000000)`，后一处从第二段中间开始。一台 8 GB + 128 GB 天马屏平板（HyperOS 3.0.7）的内存节点和它完全一样。Bootloader 不报的位置每个系统版本不同，所以从 `0x837400000` 到 `0x840000000` 整段都不用。`scripts/check-liuqin.py` 会检查该页是否保留。12 GB 的内存表不变。
+ 
++#### 低位内存试验
++
++本地 0.5.26 的所有 8 GB 构建采用[试验内存表](../variants/8gb/MemoryMapLib.c)，不改变触摸固件选择。低于 4 GiB 的五段候选区共 991 MiB（306 + 80 + 512 + 49 + 44），保留视频固件、外屏双缓冲 `[0xF4000000, 0xF8000000)`、高位 140 MiB 和顶部 1 MiB。恢复原版需用官方标签重新构建固件；仅替换内核不能还原 UEFI 表。
++
++用 Python 3.13 分别设置 `LIUQIN_RAM_GB=8`、`12`、`16` 运行 `python3 scripts/check-low-memory.py`，预期为 991、1065、1065 MiB。静态检查只覆盖内存表、ADT 排除项和驱动中的地址常量，不能排除固件或 DMA 占用。构建后还需对同批次的 8 GB FD 显式调用 [verify_fd](../scripts/verify_liuqin_fd.py)，核对外层 1 份、内层 45 份表；不匹配时停止核查。实际可用量要看内核逐页探测结果和 `hw.memsize`，本版未实机验证。
++
++#### 16 GB 机型
++
+ 16 GB 的内存表（`variants/16gb/MemoryMapLib.c`）按一台 16 GB + 512 GB 华星屏平板的 `/proc/iomem` 写成（[#40](https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos/issues/40)），没有在平板上试过。低位和 12 GB 的一样；高位到 `0xB80000000`，共 14 GiB。这台平板的安卓没有把 `[0x835300000, 0x835900000)` 和 `[0x837700000, 0x840000000)` 列成内存。Bootloader 不报的位置每个系统版本不同，所以从 `0x834000000` 到 `0x840000000` 整段都不用，共 192 MiB。和 12 GB 的区别只有内存，所以 `LIUQIN_RAM_GB=16` 只用来做安装包：`boot` 和 `system` 会按 256 GB 的存储去做。
+ 
+ ## 默认配置
+diff --git a/porting.toml b/porting.toml
+index 149504e6efa48a1babc1b9f475c9ae01c11d4f05..6972aaef1da90c37d7fe02307488d88a65f4a7b1 100644
+--- a/porting.toml
++++ b/porting.toml
+@@ -29,7 +29,7 @@ procedure = [
+   "Run ./unixnu fetch -D ../UniXNU-liuqin and ./unixnu status --json -D ../UniXNU-liuqin.",
+   "Run the Format 2 steps: build kernel, package, firmware, prepare-macos-install.py, build userdata, payload and bootimg.",
+ ]
+-findings = ["LIUQIN_RAM_GB=16 (or scripts/package.sh --ram 16gb) builds for 16 GB of memory: variants/16gb.toml is merged into build/liuqin-device-16gb; only the memory map differs from board.toml. Meant for pack, because boot and system keep the 256 GB storage.","On 0.5.6 a screen recording encoded 1612 pictures in 43.8 s and lost none, then one was refused (-12902) while Safari decoded a video: every process's client wrote the shared record of messages, and the surface numbers were read back from it. Also 17 times HFI_SYS_ERROR_FATAL from 640x360 previews of one frame: DRAIN, RESUME of both ports, STOP at once. Fixed in code for 0.5.9: the numbers come from the call's arguments, a drained session resumes only with its next frame and only the input port, as in the vendor driver. Host tests passed; not yet on the tablet.", "A screen recording on 0.5.5 with the encoder on lost every key picture but the first and stopped after 20 s: a key picture of 2880x1800 had more bytes than the 256 KiB queue to the guest, and pieces that did not fit were dropped. From 0.5.6 on a piece waits for room and the queue has 1 MiB; the firmware's debug level is told again after a sleep, 0 too; the encoder is on by default (hw-encoder=0). Host tests only.", "0.5.5 on the tablet: the encoder works with the protected ARP buffer. H.264 and HEVC, 60 pictures of 1280x720 and 120 of 2880x1800 each, all came back (about 200 a second at the full size), without a firmware error or a reset (scripts/hw-encoder-test/run.sh). The pictures themselves, the screen recording and the power are not checked yet.", "0.5.4 stopped the tablet at the first encoded picture, after the firmware reported HFI_SYS_ERROR_NOC. The VPU reads the encoder's ARP buffer through stream 0x2184 with the owner CP_NON_PIXEL (msm_vidc and the vendor device tree do the same); it was not routed. From 0.5.5 on the buffer has a region of its own, given to that owner with qcom_scm_assign_mem's call, and a context bank whose tables that owner may read. Host tests only.", "patches/qcom-iris: an encoder of the VPU 2.0 is set up as msm_vidc does it (port, content and order of the properties), and a firmware that stays busy with no session is reset after six seconds. 0.5.4, host tests only.", "0.5.2 stopped the whole tablet 16 s after the start, where a remote desktop program tries the encoder at the login; its log (kern.unixnu_prev_log) ends there without a panic. 0.5.2 is the first version that gives the encoder pictures. So the encoder is off by default: hw-encoder=1 or kern.hwencoder offers it, bits 1 to 3 take parts of it away for a test (scripts/hw-encoder-test/run.sh), and each step is put on the medium first. IOSurface selectors 4, 0x22 and 0x23 are the same in macOS 27.3; a lookup there may answer address -1 for a surface already held.", "0.5.2 hung at the login screen on every start (no log yet). Its drain of frames that waited half a second in decode order dropped a slowly shown clip on the host test, and is gone; a session outlives its dfin only for a player that waits for every frame.", "patches/qcom-iris: the encoder's supported properties, the frames of other processes and the life of a decoder's device session follow what 0.5.1 showed on the tablet; no boot argument changed.", "board.toml names the first firmware tool, which puts the video processor's firmware into the Data addon (area video).", "patches/armdtplatform is UniXNU/ArmDTPlatform 3f19fa8 with its author, applied to the core's pin e8bd8d5 by scripts/package.sh; it changes the power parent of what is below a USB host controller and of nothing else.", "README.md and docs/INSTALL.md say how the desktop comes up alone, how the menu bar shows a new version, and that some tablets' charging firmware kept them below 20 W (#28); no configuration changes.", "macOS 27.3 asks HOST_VM_INFO64 for 104 integers where this kernel knows 62; patches/xnu-12377/liuqin-macos-host-vm-stats-revision.patch takes that as a newer revision, so that the warning about memory corruption stops (Dimerry, #3, who has it running). Not run on this tablet yet.", "No Secure Enclave or effaceable storage: /defaults no-effaceable-storage = 1 lets apfs.kext keep the unlock record of an account in the container keybag. Without it 0.1.8 made the SecureToken and still refused to change the password.", "scripts/package.sh applies patches/applekeystorestate to the core's key store, as it does for the other submodules.", "board.toml gains four more signed-text fixups for MenuBarAgent (display); no argument changes.", "The guides describe the start page without a countdown and what to do when GitHub cannot be reached.", "The front page and the guides describe updating from the menu bar, and that it ran only in the virtual tablet.", "The front page and the install guide say what ran on the tablet and what only in the virtual one, after the first installation there; the installer's pictures show the stop button.", "The front page and the guides no longer open with upstream's 'build-tested only, do not flash', by the owner's decision: they say what ran on the one tablet and what only in the virtual one. AGENTS.md asks for that instead of the old warning.", "docs/images/installer.png and start-page.png are drawn by the programs themselves (installer-ui --headless, scripts/check-start-menu.py), not photographed.", "docs/INSTALL.md describes the installation from any computer with fastboot; the way from a Mac moved to docs/BUILD.md.", "The start screen is again the one of image mac14id (start 35), which also keeps the login page from the Dock's start until the desktop has its picture. It had been taken back because that login page had no keyboard; since 0.1.10 it has one. The one between gave way 20 s after the first frame, picture or not: on 0.1.10 the owner saw a black desktop fill up slowly, and the log says nothing bright (reports/installer-runs.md). The limits are 40 s now, and a desktop of one color, unless it is black, counts after 5 s.", "One boot image holds macOS, Android's own kernel and an installer: firmware/StartStage runs before the firmware, asks which to start and enters it as the bootloader would have. Any fault or damaged part starts macOS.", "The exec hook is native_boot_screen_exec: build-fileset-release-reference.py stubs undefined kernel hooks by the prefixes native_, sheng_, boot_log_ and boot_progress_ only.", "docs/INSTALL.md says how to turn automatic login off for a login page.", "liuqin-macos-boot-screen.patch tells package/BootScreen.c of every exec, for the Dock's first one (display).", "boot-screen=1 is a built-in argument: the display driver draws the start screen that the firmware began and the kernel's own progress meter stays away. Not started on liuqin yet.", "timebase-hz=24000000 is now a built-in argument. The SM8475's counter runs at 19.2 MHz and Apple's userspace is built for 24 MHz: libswift_Concurrency's deadlines came a quarter of the uptime late, which held each AirDrop file back by 63, 154 and 345 s in start 32. The kernel scales every read of the counter and every timer; libsystem's routine is changed in place (timebase-user=1). Start 33: 20.04 s of uptime are 480938135 ticks.", "artwork-device-subtype = 0 under adt.product.u32: the OS profile's 1986 names the 14-inch MacBook Pro with a hole in its panel, for which SkyLight takes the hole's place from CoreUI's outline (SystemAppearance's asset Eraserhead_1986) and the menu bar keeps a black pill over it. This panel has no hole. Whether an activity still brings up the pill is not yet seen on liuqin.", "StartMenuDxe holds the pictures and the logic of a start menu for macOS or Android; no firmware image contains it yet, because it cannot go back into Android's kernel.", "The default account of a new installation is admin with the password admin; docs/INSTALL.md says how to change both. An upgrade never touches the account: the seed is written only with data-reset=1.", "scripts/build-mac.sh collects the steps of a build on a Mac, from the tools to the images. Its step tools ran from an empty folder on the Mac; sources, images, driver, boot and system have not been walked through with it on a second Mac.", "awdl=0 turns AWDL off; nothing was added to the kernel arguments. kern.unixnu_awdl_rxcfg picks a way to receive for a test and goes back by itself after a minute.", "Fourteen patches from the OnePlus Pad 2 Pro port (liuqin-macos-*.patch) give the kernel what a Mac's has: the kernel options of a Mac without the memory policy of a phone, encrypted swap with up to 100 files, one copy of the shared cache's signed pages for all processes, inner shareable memory, and the work interval, persona and workloop calls macOS programs make. Of the port's other local patches the core has the same change already, or they concern its own chip.", "patches/gopframebuffer/0002 adds the calls with which drivers/LiuqinGpu takes the compositor's frames. The image workflow applies patches/gopframebuffer and patches/adrenometal too, as scripts/package.sh always did.", "patches/unixnu/0010 adds one line to the core's accelerator class: with drivers/LiuqinGpu on the GPU every connection goes there. scripts/package.sh and the image workflow apply it like the patches before it; with the default arguments it changes nothing.",
++findings = ["Local 0.5.26 trial: all 8 GB panel variants use the 991 MiB low DDR map. Local 8+128 profile selects CSOT (touch-fw=0) and 72 GiB Data; both larger memory maps stay unchanged. Source only, not device verified.", "LIUQIN_RAM_GB=16 (or scripts/package.sh --ram 16gb) builds for 16 GB of memory: variants/16gb.toml is merged into build/liuqin-device-16gb; only the memory map differs from board.toml. Meant for pack, because boot and system keep the 256 GB storage.","On 0.5.6 a screen recording encoded 1612 pictures in 43.8 s and lost none, then one was refused (-12902) while Safari decoded a video: every process's client wrote the shared record of messages, and the surface numbers were read back from it. Also 17 times HFI_SYS_ERROR_FATAL from 640x360 previews of one frame: DRAIN, RESUME of both ports, STOP at once. Fixed in code for 0.5.9: the numbers come from the call's arguments, a drained session resumes only with its next frame and only the input port, as in the vendor driver. Host tests passed; not yet on the tablet.", "A screen recording on 0.5.5 with the encoder on lost every key picture but the first and stopped after 20 s: a key picture of 2880x1800 had more bytes than the 256 KiB queue to the guest, and pieces that did not fit were dropped. From 0.5.6 on a piece waits for room and the queue has 1 MiB; the firmware's debug level is told again after a sleep, 0 too; the encoder is on by default (hw-encoder=0). Host tests only.", "0.5.5 on the tablet: the encoder works with the protected ARP buffer. H.264 and HEVC, 60 pictures of 1280x720 and 120 of 2880x1800 each, all came back (about 200 a second at the full size), without a firmware error or a reset (scripts/hw-encoder-test/run.sh). The pictures themselves, the screen recording and the power are not checked yet.", "0.5.4 stopped the tablet at the first encoded picture, after the firmware reported HFI_SYS_ERROR_NOC. The VPU reads the encoder's ARP buffer through stream 0x2184 with the owner CP_NON_PIXEL (msm_vidc and the vendor device tree do the same); it was not routed. From 0.5.5 on the buffer has a region of its own, given to that owner with qcom_scm_assign_mem's call, and a context bank whose tables that owner may read. Host tests only.", "patches/qcom-iris: an encoder of the VPU 2.0 is set up as msm_vidc does it (port, content and order of the properties), and a firmware that stays busy with no session is reset after six seconds. 0.5.4, host tests only.", "0.5.2 stopped the whole tablet 16 s after the start, where a remote desktop program tries the encoder at the login; its log (kern.unixnu_prev_log) ends there without a panic. 0.5.2 is the first version that gives the encoder pictures. So the encoder is off by default: hw-encoder=1 or kern.hwencoder offers it, bits 1 to 3 take parts of it away for a test (scripts/hw-encoder-test/run.sh), and each step is put on the medium first. IOSurface selectors 4, 0x22 and 0x23 are the same in macOS 27.3; a lookup there may answer address -1 for a surface already held.", "0.5.2 hung at the login screen on every start (no log yet). Its drain of frames that waited half a second in decode order dropped a slowly shown clip on the host test, and is gone; a session outlives its dfin only for a player that waits for every frame.", "patches/qcom-iris: the encoder's supported properties, the frames of other processes and the life of a decoder's device session follow what 0.5.1 showed on the tablet; no boot argument changed.", "board.toml names the first firmware tool, which puts the video processor's firmware into the Data addon (area video).", "patches/armdtplatform is UniXNU/ArmDTPlatform 3f19fa8 with its author, applied to the core's pin e8bd8d5 by scripts/package.sh; it changes the power parent of what is below a USB host controller and of nothing else.", "README.md and docs/INSTALL.md say how the desktop comes up alone, how the menu bar shows a new version, and that some tablets' charging firmware kept them below 20 W (#28); no configuration changes.", "macOS 27.3 asks HOST_VM_INFO64 for 104 integers where this kernel knows 62; patches/xnu-12377/liuqin-macos-host-vm-stats-revision.patch takes that as a newer revision, so that the warning about memory corruption stops (Dimerry, #3, who has it running). Not run on this tablet yet.", "No Secure Enclave or effaceable storage: /defaults no-effaceable-storage = 1 lets apfs.kext keep the unlock record of an account in the container keybag. Without it 0.1.8 made the SecureToken and still refused to change the password.", "scripts/package.sh applies patches/applekeystorestate to the core's key store, as it does for the other submodules.", "board.toml gains four more signed-text fixups for MenuBarAgent (display); no argument changes.", "The guides describe the start page without a countdown and what to do when GitHub cannot be reached.", "The front page and the guides describe updating from the menu bar, and that it ran only in the virtual tablet.", "The front page and the install guide say what ran on the tablet and what only in the virtual one, after the first installation there; the installer's pictures show the stop button.", "The front page and the guides no longer open with upstream's 'build-tested only, do not flash', by the owner's decision: they say what ran on the one tablet and what only in the virtual one. AGENTS.md asks for that instead of the old warning.", "docs/images/installer.png and start-page.png are drawn by the programs themselves (installer-ui --headless, scripts/check-start-menu.py), not photographed.", "docs/INSTALL.md describes the installation from any computer with fastboot; the way from a Mac moved to docs/BUILD.md.", "The start screen is again the one of image mac14id (start 35), which also keeps the login page from the Dock's start until the desktop has its picture. It had been taken back because that login page had no keyboard; since 0.1.10 it has one. The one between gave way 20 s after the first frame, picture or not: on 0.1.10 the owner saw a black desktop fill up slowly, and the log says nothing bright (reports/installer-runs.md). The limits are 40 s now, and a desktop of one color, unless it is black, counts after 5 s.", "One boot image holds macOS, Android's own kernel and an installer: firmware/StartStage runs before the firmware, asks which to start and enters it as the bootloader would have. Any fault or damaged part starts macOS.", "The exec hook is native_boot_screen_exec: build-fileset-release-reference.py stubs undefined kernel hooks by the prefixes native_, sheng_, boot_log_ and boot_progress_ only.", "docs/INSTALL.md says how to turn automatic login off for a login page.", "liuqin-macos-boot-screen.patch tells package/BootScreen.c of every exec, for the Dock's first one (display).", "boot-screen=1 is a built-in argument: the display driver draws the start screen that the firmware began and the kernel's own progress meter stays away. Not started on liuqin yet.", "timebase-hz=24000000 is now a built-in argument. The SM8475's counter runs at 19.2 MHz and Apple's userspace is built for 24 MHz: libswift_Concurrency's deadlines came a quarter of the uptime late, which held each AirDrop file back by 63, 154 and 345 s in start 32. The kernel scales every read of the counter and every timer; libsystem's routine is changed in place (timebase-user=1). Start 33: 20.04 s of uptime are 480938135 ticks.", "artwork-device-subtype = 0 under adt.product.u32: the OS profile's 1986 names the 14-inch MacBook Pro with a hole in its panel, for which SkyLight takes the hole's place from CoreUI's outline (SystemAppearance's asset Eraserhead_1986) and the menu bar keeps a black pill over it. This panel has no hole. Whether an activity still brings up the pill is not yet seen on liuqin.", "StartMenuDxe holds the pictures and the logic of a start menu for macOS or Android; no firmware image contains it yet, because it cannot go back into Android's kernel.", "The default account of a new installation is admin with the password admin; docs/INSTALL.md says how to change both. An upgrade never touches the account: the seed is written only with data-reset=1.", "scripts/build-mac.sh collects the steps of a build on a Mac, from the tools to the images. Its step tools ran from an empty folder on the Mac; sources, images, driver, boot and system have not been walked through with it on a second Mac.", "awdl=0 turns AWDL off; nothing was added to the kernel arguments. kern.unixnu_awdl_rxcfg picks a way to receive for a test and goes back by itself after a minute.", "Fourteen patches from the OnePlus Pad 2 Pro port (liuqin-macos-*.patch) give the kernel what a Mac's has: the kernel options of a Mac without the memory policy of a phone, encrypted swap with up to 100 files, one copy of the shared cache's signed pages for all processes, inner shareable memory, and the work interval, persona and workloop calls macOS programs make. Of the port's other local patches the core has the same change already, or they concern its own chip.", "patches/gopframebuffer/0002 adds the calls with which drivers/LiuqinGpu takes the compositor's frames. The image workflow applies patches/gopframebuffer and patches/adrenometal too, as scripts/package.sh always did.", "patches/unixnu/0010 adds one line to the core's accelerator class: with drivers/LiuqinGpu on the GPU every connection goes there. scripts/package.sh and the image workflow apply it like the patches before it; with the default arguments it changes nothing.",
+   "The official main macOS core requires the full upstream diagnostic support files; liuqin keeps the upstream BootLog/BootDiagExport/BootWatchdogPolicy/SourceRootBinding/SourceRootPolicies implementations and only supplies documented weak defaults for providers liuqin does not select.",
+   "The upstream SM8475 device package is vendored locally as soc/sm8475; the official SM8550 SoC source is not compatible with liuqin.",
+   "An exported device tree node with an interrupts property stops XNU in IODTGetICellCounts(), as /arm-io/gpu did on the tablet on 2026-12-25; scripts/check-liuqin.py refuses one.",
+@@ -67,7 +67,7 @@ procedure = [
+   "./unixnu build firmware -D ../UniXNU-liuqin --uefi ../uefi-sheng.",
+   "python3 scripts/build-liuqin-dtb.py and python3 scripts/check-liuqin.py validate the DTB and memory-map descriptors.",
+ ]
+-findings = ["variants/16gb/MemoryMapLib.c carries the memory map for 16 GB of memory; scripts/check-liuqin.py refuses one that leaves the hypervisor's two ranges of issue #40 free (LIUQIN_RAM_GB=16). Not on a tablet yet.","A 12 GB tablet with HyperOS 3 (OS3.0.7.0.VMYCNXM) stops at the Apple logo before the kernel's log port appears. Its bootloader leaves 0x837500000..0x837B00000 out of the memory node, the only place where the firmware's table called memory free that is not there; DarwinBoot cleans the cache over all of that before it enters the kernel. The table now reserves 8 MiB from 0x837400000. That it stops there is inferred; not run on that tablet yet.", "The start page has three equal cards, macOS, Android and the installer, no countdown and nothing chosen beforehand; it waits until somebody chooses. Only a start by the charger and a request of macOS go on by themselves.", "macOS can choose the next start: package/NextStart.h keeps a request and its complement in two bytes of the power chip's memory. The start page takes it once, clears it before following it, shows the choice without counting down and passes liuqin.wish=update to the installer. Anything else in the two bytes is left alone and means the usual start.", "One boot image holds macOS, Android's own kernel and an installer: firmware/StartStage runs before the firmware, asks which to start and enters it as the bootloader would have. Any fault or damaged part starts macOS.", "BootScreenDxe takes the panel before anything draws on it: a logo and a bar, turned for the landscape picture. The firmware's log, text console and boot menu go on in a second picture inside the reserved display memory, which takes the panel when the kernel is not entered within 45 s. Not started on liuqin yet.", "StartMenuDxe holds the pictures and the logic of a start menu for macOS or Android; no firmware image contains it yet, because it cannot go back into Android's kernel.", "The memory map is split where Android's /proc/iomem of this tablet splits it, so a range that belongs to a remote processor or the hypervisor stays reserved although its neighbours are free.",
++findings = ["Local CSOT check requires a single touch-fw=0, the original vendor firmware digests, and the existing 72 GiB Data geometry.", "The 8 GB trial keeps 0x837400000..0x840000000 reserved as one descriptor, including the fault page, and excludes the top MiB. No FD built for this revision yet.", "variants/16gb/MemoryMapLib.c carries the memory map for 16 GB of memory; scripts/check-liuqin.py refuses one that leaves the hypervisor's two ranges of issue #40 free (LIUQIN_RAM_GB=16). Not on a tablet yet.","A 12 GB tablet with HyperOS 3 (OS3.0.7.0.VMYCNXM) stops at the Apple logo before the kernel's log port appears. Its bootloader leaves 0x837500000..0x837B00000 out of the memory node, the only place where the firmware's table called memory free that is not there; DarwinBoot cleans the cache over all of that before it enters the kernel. The table now reserves 8 MiB from 0x837400000. That it stops there is inferred; not run on that tablet yet.", "The start page has three equal cards, macOS, Android and the installer, no countdown and nothing chosen beforehand; it waits until somebody chooses. Only a start by the charger and a request of macOS go on by themselves.", "macOS can choose the next start: package/NextStart.h keeps a request and its complement in two bytes of the power chip's memory. The start page takes it once, clears it before following it, shows the choice without counting down and passes liuqin.wish=update to the installer. Anything else in the two bytes is left alone and means the usual start.", "One boot image holds macOS, Android's own kernel and an installer: firmware/StartStage runs before the firmware, asks which to start and enters it as the bootloader would have. Any fault or damaged part starts macOS.", "BootScreenDxe takes the panel before anything draws on it: a logo and a bar, turned for the landscape picture. The firmware's log, text console and boot menu go on in a second picture inside the reserved display memory, which takes the panel when the kernel is not entered within 45 s. Not started on liuqin yet.", "StartMenuDxe holds the pictures and the logic of a start menu for macOS or Android; no firmware image contains it yet, because it cannot go back into Android's kernel.", "The memory map is split where Android's /proc/iomem of this tablet splits it, so a range that belongs to a remote processor or the hypervisor stays reserved although its neighbours are free.",
+   "DTB reserved-memory entries are cross-checked against MemoryMapLib descriptors, including the ramoops region spanning the UEFI FD window and ADSP inside the PIL carveout.",
+   "The DTS leaves the GPU, GMU and GPU SMMU nodes disabled: no driver in this build reads them, and the exported GPU interrupts property made XNU abort in IODTGetICellCounts() on this tablet (2026-12-25).",
+   "On 8 GB, check-liuqin.py requires the 4 KiB UEFI page at 0x839700000 to be reserved even though the DTB does not list it.",
+@@ -102,7 +102,7 @@ paths = ["board.toml", "dts/liuqin.dts", "soc/sm8475/dts/**"]
+ inputs = ["12 GB liuqin SKU: low DRAM bank plus high bank; owned window 0x180000000 with 64 excluded/outside-range slots."]
+ configuration = ["payload.adt owned_memory_size = 0x180000000 is the 6 GiB window of the 12 GB unit; the high DRAM below it is adopted through the outside table, and so is the free part of the low 2 GiB bank, each page tried first, so macOS has 10.98 GiB, 64 MiB less since they are kept for the external display.", "Data uses packed ramdisk seed and persistent data-persist=2 with volume UUID F7F986C9-5BA6-4248-B29F-D978C43D4D25."]
+ procedure = ["Read hw.memsize, vm.swapusage and the memory lines at the start of the kernel log."]
+-findings = ["16 GB (LIUQIN_RAM_GB=16, variants/16gb): the low bank is the 12 GB tablet's, the high one reaches 0xB80000000. Written from /proc/iomem of a 16 GB + 512 GB CSOT tablet (issue #40), where Android has no System RAM in 0x835300000..0x835900000 and 0x837700000..0x840000000; 0x834000000..0x840000000 is reserved. DarwinBoot measures the window itself (14 GiB); owned_memory_size stays the 6 GiB it falls back to. The larger window leaves the kernel map 4 GiB less of addresses, half of which the compressor gives up (liuqin-macos-swap-budget.patch). Not built and on no tablet yet.", "The video processor's firmware loads at 0x85700000 (7 MiB), inside the range that board.toml keeps back already, and its buffers go through a context bank of their own on the apps SMMU (area video).", "board.toml keeps 64 MiB at 0xF4000000 back from the kernel for the external display's two buffers, so the low bank gives 1065 MiB instead of 1129. vm_page_find_contiguous cannot give them: it walks the page array and stops at the first page above the limit, and the low bank's pages were adopted outside the array (0.4.4: no run of 563 pages, scanned 1). Not run on the tablet yet.", "board.toml: mem-speed=1 came in; aks-sls=3 was out in 0.1.19 only, where the sign-in to an Apple Account failed as before; the memory map is unchanged. Nothing but the GPU asked for a memory speed: on 0.1.18 one core wrote 21 GB/s, two 23, four 26 and eight 27 (dd from /dev/zero, 64 MiB blocks), so the bootloader seems to leave it at 2092 of 3196 MHz. package/MemorySpeed.cpp asks for the highest rate while there is work for two cores or a touch, and for 2092 MHz otherwise; not run on the tablet yet.", "board.toml: /defaults no-effaceable-storage = 1 concerns apfs.kext alone; the memory map, reserved ranges and storage geometry are unchanged.", "The firmware reserves 8 MiB from 0x837400000, of which the bootloader of HyperOS 3 keeps 6 MiB; macOS has 8 MiB less on every tablet (see firmware).", "board.toml gains four more signed-text fixups for MenuBarAgent (display); nothing else of this area changes.", "board.toml gains three signed-text fixups for MenuBarAgent (display); nothing of this area changes.", "The start stage maps only the 2 MiB blocks it touches, cleans them and leaves with the MMU and caches off, as the arm64 boot protocol asks.", "The start screen (display, firmware) adds one built-in boot argument and one object of the display driver; nothing of this area changes.", "board.toml gains a signed-text fixup for MenuBarAgent (display); nothing else of this area changes.", "board.toml names a panel without a hole (artwork-device-subtype = 0); nothing else of this area changes.", "AudioProbe.cpp gives the DSP a buffer at the fixed address 0xFC000000, because the DSP takes 32-bit addresses. While the whole low bank was unused that needed no reservation. scripts/check-low-memory.py fails when a driver names an address of memory the kernel hands out.", "The kernel loads one word from every page of such a range before it takes the page. Until now one refused load gave up the rest of the range; with liuqin-macos-outside-probe.patch only the page itself stays out. The kernel logs how many pages it took and how many it refused.", "macOS had 9.6 GiB of this tablet's 12: the low bank, 2 GiB from 0x80000000, was reserved whole. MemoryMapLib.c now names the ranges Android's own memory map lists as free, and board.toml keeps six ranges back: the panel's picture, the panic log, the remote processors' firmware, the 256 MiB the boot loader loads this image into, the secure world, and the last 128 MiB with the DSP's audio buffer. That leaves 1129 MiB of the low bank and 152 MiB of the high one; no start has used it yet. memory-outside=0 leaves the low bank out.", "The owned window is sized for 8 GB hardware instead of the 12/16 GB sheng large window.", "The Wi-Fi stack of the branch wifi-full-stack changes nothing in the memory layout; board.toml only gained the build of wpa_supplicant."]
++findings = ["8 GB trial: five HLOS spans below 4 GiB total 991 MiB before XNU page probes. The 7 MiB VPU carveout stays in PIL Reserved. The two 32 MiB DP buffers remain outside UEFI allocations. Static checks cannot establish firmware or DMA ownership, external display operation or usable RAM. No device result for this trial on 0.5.26.", "16 GB (LIUQIN_RAM_GB=16, variants/16gb): the low bank is the 12 GB tablet's, the high one reaches 0xB80000000. Written from /proc/iomem of a 16 GB + 512 GB CSOT tablet (issue #40), where Android has no System RAM in 0x835300000..0x835900000 and 0x837700000..0x840000000; 0x834000000..0x840000000 is reserved. DarwinBoot measures the window itself (14 GiB); owned_memory_size stays the 6 GiB it falls back to. The larger window leaves the kernel map 4 GiB less of addresses, half of which the compressor gives up (liuqin-macos-swap-budget.patch). Not built and on no tablet yet.", "The video processor's firmware loads at 0x85700000 (7 MiB), inside the range that board.toml keeps back already, and its buffers go through a context bank of their own on the apps SMMU (area video).", "board.toml keeps 64 MiB at 0xF4000000 back from the kernel for the external display's two buffers, so the low bank gives 1065 MiB instead of 1129. vm_page_find_contiguous cannot give them: it walks the page array and stops at the first page above the limit, and the low bank's pages were adopted outside the array (0.4.4: no run of 563 pages, scanned 1). Not run on the tablet yet.", "board.toml: mem-speed=1 came in; aks-sls=3 was out in 0.1.19 only, where the sign-in to an Apple Account failed as before; the memory map is unchanged. Nothing but the GPU asked for a memory speed: on 0.1.18 one core wrote 21 GB/s, two 23, four 26 and eight 27 (dd from /dev/zero, 64 MiB blocks), so the bootloader seems to leave it at 2092 of 3196 MHz. package/MemorySpeed.cpp asks for the highest rate while there is work for two cores or a touch, and for 2092 MHz otherwise; not run on the tablet yet.", "board.toml: /defaults no-effaceable-storage = 1 concerns apfs.kext alone; the memory map, reserved ranges and storage geometry are unchanged.", "The firmware reserves 8 MiB from 0x837400000, of which the bootloader of HyperOS 3 keeps 6 MiB; macOS has 8 MiB less on every tablet (see firmware).", "board.toml gains four more signed-text fixups for MenuBarAgent (display); nothing else of this area changes.", "board.toml gains three signed-text fixups for MenuBarAgent (display); nothing of this area changes.", "The start stage maps only the 2 MiB blocks it touches, cleans them and leaves with the MMU and caches off, as the arm64 boot protocol asks.", "The start screen (display, firmware) adds one built-in boot argument and one object of the display driver; nothing of this area changes.", "board.toml gains a signed-text fixup for MenuBarAgent (display); nothing else of this area changes.", "board.toml names a panel without a hole (artwork-device-subtype = 0); nothing else of this area changes.", "AudioProbe.cpp gives the DSP a buffer at the fixed address 0xFC000000, because the DSP takes 32-bit addresses. While the whole low bank was unused that needed no reservation. scripts/check-low-memory.py fails when a driver names an address of memory the kernel hands out.", "The kernel loads one word from every page of such a range before it takes the page. Until now one refused load gave up the rest of the range; with liuqin-macos-outside-probe.patch only the page itself stays out. The kernel logs how many pages it took and how many it refused.", "macOS had 9.6 GiB of this tablet's 12: the low bank, 2 GiB from 0x80000000, was reserved whole. MemoryMapLib.c now names the ranges Android's own memory map lists as free, and board.toml keeps six ranges back: the panel's picture, the panic log, the remote processors' firmware, the 256 MiB the boot loader loads this image into, the secure world, and the last 128 MiB with the DSP's audio buffer. That leaves 1129 MiB of the low bank and 152 MiB of the high one; no start has used it yet. memory-outside=0 leaves the low bank out.", "The owned window is sized for 8 GB hardware instead of the 12/16 GB sheng large window.", "The Wi-Fi stack of the branch wifi-full-stack changes nothing in the memory layout; board.toml only gained the build of wpa_supplicant."]
+ completion = ["Memory map adopted without holes or overlap on hardware."]
+ limits = ["No 16 GB tablet has started macOS; its memory map was only checked on a computer.", "hw.memsize is 11793317888 since start 27, and all 72256 pages of the low bank were taken. A load that fills the memory and the swap has not been run."]
+ next_action = ["Run a load larger than the memory and watch swap and compressor."]
+@@ -130,7 +130,7 @@ findings = ["BootDiagExport.c has the read-only text kern.hwvideo_diag for the v
+   "Also as in that port: the host's six clock branches are switched on before use, SMMU registers are accessed with one plain load or store each, and request descriptors are written in 4-byte stores. Its unverified-read switch and relaxed root publication were not taken.",
+   "Hardware IO coherence and WriteBooster are off unless native-ufs-coherent=1 or native-ufs-wb=1 is given; neither has run on SM8475.",
+   "The device is in UFS power-down (bCurrentPowerMode 0x33) at the hand-off on this tablet; the driver's START STOP UNIT wakes it.",
+-  "prepare-macos-install.py and build-userdata-macos.py honor UNIXNU_DEVICE and UNIXNU_ROOT so the optional 8 GB variant overlay (data_gib=80) can be used without changing the default board.toml.",
++  "prepare-macos-install.py and build-userdata-macos.py honor UNIXNU_DEVICE and UNIXNU_ROOT so the local 8 GB CSOT overlay (data_gib=72) can be used without changing the default board.toml.",
+ ]
+ completion = ["Root policy tables verify against the shipped signed headers and static kernel preflight reports all three windows."]
+ limits = ["macOS has started from userdata in every start since the fourth, and files, accounts and settings outlast restarts. No test of the filesystem after a long write or a cut of power has been made. The macos partition that the installer makes has been read in QEMU only."]
+@@ -326,7 +326,7 @@ paths = ["scripts/**", "installer/**", ".github/workflows/**", "board.toml"]
+ inputs = ["External UniXNU main checkout, uefi-sheng main checkout and local macOS 27.3 IPSW cache; local Data seed (not committed)."]
+ configuration = ["scripts/package.sh wraps unixnu release with the liuqin 16 KiB/4 KiB defconfig selection, the 12 GB UEFI target and the m2v GPU backend; scripts/build-mac.sh is the way from nothing to an image.", ".github/workflows/macos-lab.yml follows the Format 2 flow: prepare-macos-install.py writes the defconfig, then kernel/package/firmware/userdata/payload/bootimg; it uploads build reports, and boot.img in a private repository if asked to.", "No images, IPSW, Data seed or build outputs are committed. installer.img and installer.json are put into a release by the owner; they hold neither the macOS system nor its kernel."]
+ procedure = ["scripts/package.sh --os macos --page-size 16k --gpu-backend m2v --uefi ../uefi-sheng; then build-userdata-macos.py --page-size 16k."]
+-findings = ["scripts/check-usb-host.py also runs the combo PHY shared by USB 3 and the display over registers in memory; the image is built as before.", "LIUQIN_RAM_GB=16 scripts/build-mac.sh pack VERSION adds a build for 16 GB of memory to a pack, as for 8 GB. The installer takes more than 13 and up to 16 GiB for such a tablet; its Linux saw 14.0 GiB on the one of issue #40. Checked with made-up builds; none with macOS in it yet.", "The Data addon gets the video processor's firmware (2 MB) from scripts/stage-liuqin-video-firmware.py, the first of board.toml's firmware_tools; checked by its SHA-256, no image has it yet.", "scripts/package.sh applies patches/armdtplatform to the core's ArmDTPlatform as it does the other submodules' patches.", "The Finder opened its windows of the last session again at every login: on 0.2.0 (2026-12-29) AppKit logged shouldRestoreState=1 for it and restored four, with TALLogoutSavesState=0 and TALBlockSavingAndLaunch=1 in com.apple.loginwindow, so those two do not rule it. The owner wants the desktop alone. The job org.unixnu.finder-windows writes ApplePersistenceIgnoreState = true to /Library/Preferences/com.apple.finder at the start unless it is set there; a user's own setting goes before it. On the tablet AppKit has restored nothing since (hasPersistentStateToRestore=0 at each start up to 0.4.6). What the owner still saw on 0.4.4, Finder windows that go away by themselves, is talagentd: at the login it shows pictures of the windows in the Finder's last saved state (four, of 0.2.0) until the Finder has checked in, about 3 s, and with the setting on the Finder no longer replaces that state. It does not end by itself soon: talagentd's key for the pictures changes every 259200 s, but the wait is reckoned at the login, when the tablet's clock may still be at 2026-12-24. On 0.4.8 the same four were shown. With the files of that state removed by hand, the next start (0.4.9) shows none: Bitmaps Ready (1 apps, 0 windows). No job removes the state, so a tablet updated from before 0.2.6 may still have it.", "scripts/check-charge-auth.py also checks that a running fast charge is ended by the lowered limit, a slow one begun again, limit and input given back, that a suspended input is not taken for a pulled cable, that a charger without a vendor is recognised, and that the second gauge is found and marked where a firmware has it 0 to 14 numbers higher; nothing of the package or the build changes.", "scripts/check-wifi-address.py checks on the computer that 200000 neighbouring tablet numbers give 200000 different Wi-Fi addresses, each valid for one station.", "The installer finds out which tablet it is on (installer/tablet/model.py): memory from /proc/meminfo, storage from the partition table, the panel from msm_drm.dsi_display0 in what the bootloader said. Before an installation and before an update it goes on only if the image has a build for the memory and knows the panel; otherwise a page says so and nothing is written. Everything but 12 GB + 256 GB + CSOT is called 社区适配 on a page of its own first. A panel that the bootloader does not name is taken from the macOS that is installed, and refused without one. installer.json says in models which tablets a release is for, read before it is downloaded.", "The panel needs no build of its own: bootimage.py puts its touch firmware into the start page, touch-fw= and Linux's device tree, and installer/init gives Linux's driver the right file. The idea is ClozyA's (#8), whose tool changed the 0.1.7 image for 12 GB + 512 GB + Tianma, and whose tablet reached the desktop with it; the tool is in the history only.", "The installer asks for a language and region and for the administrator's account, and Android may get nothing at all (Dimerry, #16). Another account or region than the default is written on the tablet into the seed of the data volume: installer/tablet/seedcfg.py unpacks it in memory, mounts it with linux-apfs-rw (installer/apfs.ko) and packs it again. linux-apfs-rw gives up the blocks of the internal pool that it replaces, because these containers have no queue for them: 14 of 4548 in the check below, and everything else of the volume is consistent. This is done once before the page that asks for the last time, so that what cannot work ends before anything is lost. macOS brings some of the property lists as XML, which the installer's Python has no parser for: seedcfg.py reads both kinds. A seed made before #16 names no language; with it the default settings are written on the tablet too.", "installer/apfs.ko is Dimerry's build of linux-apfs-rw 03187127 with one patch, sha256 660669bfdf894a4762fc16ae47bbe1bda33b3fb62ed626fea6ceff32f0490514. Built again from the public sources with the same GCC (Ubuntu 15.2.0-16ubuntu1) and the configuration in the installer's kernel: .text, .rodata, .data and all relocations are the same; the version string and the path of one kernel header are not.", "With 0 GB for Android the entry of userdata goes, macos begins at its place and takes over its unique number, and Android's boot image is not kept. The installer can make userdata again from that, and then leaves for Fastboot, where Xiaomi's own package has to bring Android back; whether that package would write the partition table itself is not known.", "One pack holds a build for each size of memory: make-installer-pack.py --add-to stores the one for 8 GB as the difference to the one for 12 GB.", "A test image is made on the Mac alone: build-installer.py --linux-of takes Linux, the interface and the start page from an earlier installer.img and the installer's programs from the repository. Compared file by file with an image made the old way: only the changed programs differ.", "The installer called a wrong Wi-Fi password a network out of reach: request() threw away the supplicant's events that came before its answer, WRONG_KEY among them. They are kept for event() now. A damaged download of a newer installer is no longer gone on with, leaving the choice of another network counts as offline, and the last page no longer promises a start by itself after some seconds. In no image yet.", "make-installer-pack.py had downloaded the kernels of the IPSW one after the other until the build's was found, 368 MB for each pack. It keeps the name of the right one beside kernelcache.decompressed now, and a later pack downloads none.", "No Secure Enclave or effaceable storage: /defaults no-effaceable-storage = 1 lets apfs.kext keep the unlock record of an account in the container keybag. Without it 0.1.8 made the SecureToken and still refused to change the password.", "macOS refuses to change a password while the key store cannot make a SecureToken: opendirectoryd logs \"Failed creating new AKS verifier: 0xe00002c7\". The software one of the OnePlus port 1.0.0 is in patches/applekeystorestate; it has not run on the tablet yet.", "The installer lists every Wi-Fi network: an answer of wpa_supplicant ends at 4096 bytes and SCAN_RESULTS dropped the rest; now it is asked in pieces.", "Android starts from the start page on the tablet: its data had been cleared by the installer, so it ended in recovery first; after wiping there it is the system of before, and macOS kept its data (the owner).", "Updating from GitHub on the tablet works (the owner, 0.1.5).", "board.toml gains four more signed-text fixups for MenuBarAgent (display); the installer itself does not change.", "build-liuqin-ath11k.py no longer cuts the Wi-Fi channels of the country down to those of the country in the calibration; the image is not built with it yet.", "The installer turns the panel off and on once before its first page: after the start page with touch the panel stayed black at Linux's first start of it on the tablet, although frames went out at 120 Hz without an underrun, and showed the picture after an off and on, twice in two tries. With the installer doing it by itself the first page came up on the tablet. The cause is not known.", "The installer looks for updates by GitHub's interface (api.github.com) first and by the website second, because from the owner's network the website answers only now and then. It gives an address five seconds to answer, goes on with a broken download, and takes an HTTP proxy.", "Asked by macOS, or by the older installer that fetched it, the installer goes straight to the update; it offers only versions that are newer. A changed version of macOS itself still shows the first page, because it is a long download.", "The installer accepts a network only when Apple's page for that answers through it, and says when a network wants a sign-in on a web page. A download has a button that stops it: the installer begins again at its first page without the Wi-Fi, and goes on from what is written.", "On the tablet the radio reports the address 00:00:00:00:00:00 and does not come up; the installer gives it a random local one. The keyboard cover's trackpad reports finger positions like a touchscreen and is found first; the interface takes only a device with INPUT_PROP_DIRECT, and scripts/check-installer-vm.py puts such a trackpad in front. In its first second the battery answers EAGAIN, which Python's buffered files turn into a TypeError.", "installer.img 0.1.0 shows nothing on the tablet: the Linux kernel it borrows gives the screen to its log (CONFIG_DRM_CLIENT_DEFAULT_LOG), so there is no /dev/fb0 for the interface. scripts/build-installer.py now asks for drm_client_lib.active=fbdev. The virtual machine has a simple framebuffer in its place and its own command line, so it cannot show this.", "scripts/package.sh names 12gb as the value --ram takes.", "scripts/build-mac.sh pack makes the installer's pack on the Mac. Its commands were run one by one for pack 0.1.0, not yet through this step.", "The radio's firmware in installer.img comes from updates/ath11k of the Ubuntu port, which its kernel looks at first and which has this tablet's calibration; the files in ath11k/ beside it are others.", "installer.img (scripts/build-installer.py) is the Ubuntu port's Linux with installer/tablet/setup.py: the tablet divides its storage, takes Apple's system from Apple's server, checks every block, puts its boot image together and writes the boot partition last. The pack in it has no Apple system or kernel, only the difference of our payload to Apple's kernel (scripts/make-installer-pack.py). The same Linux is in the boot image behind the start page's third choice, and updates from the repository's release.", "One boot image holds macOS, Android's own kernel and an installer: firmware/StartStage runs before the firmware, asks which to start and enters it as the bootloader would have. Any fault or damaged part starts macOS.", "The exec hook is native_boot_screen_exec: build-fileset-release-reference.py stubs undefined kernel hooks by the prefixes native_, sheng_, boot_log_ and boot_progress_ only.", "docs/INSTALL.md says how to turn automatic login off for a login page.", "BootScreen.c notes the time of the Dock's first exec for the display driver; nothing else of this area changes.", "scripts/package.sh applies patches/darwinboot/ to the DarwinBoot submodule: the loader's green square at the kernel entry is gone. Not started on liuqin yet.", "MenuBarAgent draws the island on a panel without a hole only when CenterHUD.emulate is set, which it reads in Apple's internal builds alone; the signed-text fixup MenuBarAgent,1fba74 removes the branch on it. Confirmed by the owner in start 33.", "board.toml names a panel without a hole (artwork-device-subtype = 0); nothing else of this area changes.", "check-wifi-awdl-host.py also checks under which number receive buffers are refilled.", "StartMenuDxe holds the pictures and the logic of a start menu for macOS or Android; no firmware image contains it yet, because it cannot go back into Android's kernel.", "build-liuqin-ath11k.py compiles two files of Ath12kWifi's src with drivers/LiuqinWifi/control/nw-control.patch.", "build-liuqin-ath11k.py applies two patches to ath11k now, AWDL and the recovery, and compiles recovery/PongRecovery.c.", "A build that stops in the firmware step leaves uefi-sheng's patches applied in out/feeds/mu_basecore-*, and the next build stops at git apply --check. build-mac.sh boot restores that generated checkout first.", "MiPadTools, the menu bar's status program, is part of the boot image: build-wifi-userspace.py stages it for /Applications with its launch agent and device profile when LIUQIN_STATUS_APP names the built program, and the kernel writes it at each start.", "build-liuqin-ath11k.py applies ath11k-awdl.patch without fuzz to the sources it prepared; build-wifi-userspace.py stages the job org.unixnu.airdrop-codes.", "check_libraries.py takes function constants (--constant fc_generic=1), one function by name (--only), and builds the compiler as the tablet has it (--release), which is the one to take times with.", "The add-on's sbin and lib are shown over /usr/sbin and /usr/lib by the macOS start (native_owner_macos_addon_sbin); the names bluetooth-bin and bluetooth-lib are iPadOS's (sheng-bluetooth-runtime.patch).", "scripts/build-turnip-metal.py also builds the folders below userland/metal/driver, and the parts of LLVM that the compiler of 0.17.0 uses (ScalarOpts, TransformUtils, Analysis, ProfileData). scripts/check-metal-driver.py also runs the test of coded_variants.cpp. scripts/iosurface-26C5035r.json has one function more, which gives a surface's name in a task.", "scripts/check-metal-driver.py runs the test of a pipeline's variants under its new name, pipeline_variants.cpp, which also has two threads that make one.", "An image has TurnipMetal.bundle beside the m2v plug-in when LIUQIN_TURNIP_METAL names one: scripts/build-wifi-userspace.py hands it to the core's addon under GPUBundles/, where the kernel protects it and its hashes join the trust cache like the m2v one's. scripts/build-turnip-metal.py builds it apart from the image, from pinned Mesa and LLVM sources.", "The core copy on the build machine also takes patches/unixnu/0010, which sends the accelerator's connections to drivers/LiuqinGpu when that has the GPU.", "check-gpu-core.py needs the UniXNU core (--unixnu) because the model runs its ring and SMMU kit; it caps the test at 2 GiB of memory, since a failing test once took all of a 16 GiB machine.", "check-status.py also reads the line kern.unixnu_disp_diag makes with the expression status/profile.json5 names for the GPU load, so a change of either fails the check.", "The core copy on the build machine takes patches/unixnu/0009 through scripts/package.sh like the others.", "prepare-macos-install.py and build-userdata-macos.py now run the explicit defconfig step, matching the standard Format 2 flow and fresh-checkout workflows.", "The old userdata and iPadOS-only workflows/configs were removed; the repository keeps only the macOS 27.3 build path.", "The desktop add-on carries the on-screen keyboards (scripts/liuqin_osk.py: a launch agent and an input method in /Library/Input Methods) and the Wi-Fi add-on wpa_supplicant (scripts/build-wifi-userspace.py). The kernel writes add-on files at each start and trusts the hashes of their programs, so a changed program needs a new image and no new system volume.", ".github/workflows/porting-record.yml checks this record against the UniXNU commit and the patch 0003 that the build uses. UniXNU's shared workflow reads its main branch, whose Adreno740 depends on Sm8550Platform, which this tablet does not use.", "A build attaches the system image 141-22145-021.dmg itself and stops when that is already attached somewhere else on the Mac.", "scripts/build-wifi-userspace.py also stages a launchd job that disables com.apple.prngseedd: it needs the Secure Enclave, and launchd started it 95 times in 31 minutes. It takes effect from the second start on.", "scripts/build-status-app.sh applies every patch of status/; the second shows the tablet's draw while it is plugged in."]
++findings = ["Local 8 GB packaging selects one touch-fw=0 and a 72 GiB Data layout. No new seed or identity is required for the existing installation. No local boot proven.", "scripts/check-low-memory.py uses low_ddr.py to check the 8 GB table against ADT exclusions and scan driver literals. scripts/verify_liuqin_fd.py provides a separate post-build check for the 8 GB trial FD only; it is not run by the stock pack script.", "scripts/check-usb-host.py also runs the combo PHY shared by USB 3 and the display over registers in memory; the image is built as before.", "LIUQIN_RAM_GB=16 scripts/build-mac.sh pack VERSION adds a build for 16 GB of memory to a pack, as for 8 GB. The installer takes more than 13 and up to 16 GiB for such a tablet; its Linux saw 14.0 GiB on the one of issue #40. Checked with made-up builds; none with macOS in it yet.", "The Data addon gets the video processor's firmware (2 MB) from scripts/stage-liuqin-video-firmware.py, the first of board.toml's firmware_tools; checked by its SHA-256, no image has it yet.", "scripts/package.sh applies patches/armdtplatform to the core's ArmDTPlatform as it does the other submodules' patches.", "The Finder opened its windows of the last session again at every login: on 0.2.0 (2026-12-29) AppKit logged shouldRestoreState=1 for it and restored four, with TALLogoutSavesState=0 and TALBlockSavingAndLaunch=1 in com.apple.loginwindow, so those two do not rule it. The owner wants the desktop alone. The job org.unixnu.finder-windows writes ApplePersistenceIgnoreState = true to /Library/Preferences/com.apple.finder at the start unless it is set there; a user's own setting goes before it. On the tablet AppKit has restored nothing since (hasPersistentStateToRestore=0 at each start up to 0.4.6). What the owner still saw on 0.4.4, Finder windows that go away by themselves, is talagentd: at the login it shows pictures of the windows in the Finder's last saved state (four, of 0.2.0) until the Finder has checked in, about 3 s, and with the setting on the Finder no longer replaces that state. It does not end by itself soon: talagentd's key for the pictures changes every 259200 s, but the wait is reckoned at the login, when the tablet's clock may still be at 2026-12-24. On 0.4.8 the same four were shown. With the files of that state removed by hand, the next start (0.4.9) shows none: Bitmaps Ready (1 apps, 0 windows). No job removes the state, so a tablet updated from before 0.2.6 may still have it.", "scripts/check-charge-auth.py also checks that a running fast charge is ended by the lowered limit, a slow one begun again, limit and input given back, that a suspended input is not taken for a pulled cable, that a charger without a vendor is recognised, and that the second gauge is found and marked where a firmware has it 0 to 14 numbers higher; nothing of the package or the build changes.", "scripts/check-wifi-address.py checks on the computer that 200000 neighbouring tablet numbers give 200000 different Wi-Fi addresses, each valid for one station.", "The installer finds out which tablet it is on (installer/tablet/model.py): memory from /proc/meminfo, storage from the partition table, the panel from msm_drm.dsi_display0 in what the bootloader said. Before an installation and before an update it goes on only if the image has a build for the memory and knows the panel; otherwise a page says so and nothing is written. Everything but 12 GB + 256 GB + CSOT is called 社区适配 on a page of its own first. A panel that the bootloader does not name is taken from the macOS that is installed, and refused without one. installer.json says in models which tablets a release is for, read before it is downloaded.", "The panel needs no build of its own: bootimage.py puts its touch firmware into the start page, touch-fw= and Linux's device tree, and installer/init gives Linux's driver the right file. The idea is ClozyA's (#8), whose tool changed the 0.1.7 image for 12 GB + 512 GB + Tianma, and whose tablet reached the desktop with it; the tool is in the history only.", "The installer asks for a language and region and for the administrator's account, and Android may get nothing at all (Dimerry, #16). Another account or region than the default is written on the tablet into the seed of the data volume: installer/tablet/seedcfg.py unpacks it in memory, mounts it with linux-apfs-rw (installer/apfs.ko) and packs it again. linux-apfs-rw gives up the blocks of the internal pool that it replaces, because these containers have no queue for them: 14 of 4548 in the check below, and everything else of the volume is consistent. This is done once before the page that asks for the last time, so that what cannot work ends before anything is lost. macOS brings some of the property lists as XML, which the installer's Python has no parser for: seedcfg.py reads both kinds. A seed made before #16 names no language; with it the default settings are written on the tablet too.", "installer/apfs.ko is Dimerry's build of linux-apfs-rw 03187127 with one patch, sha256 660669bfdf894a4762fc16ae47bbe1bda33b3fb62ed626fea6ceff32f0490514. Built again from the public sources with the same GCC (Ubuntu 15.2.0-16ubuntu1) and the configuration in the installer's kernel: .text, .rodata, .data and all relocations are the same; the version string and the path of one kernel header are not.", "With 0 GB for Android the entry of userdata goes, macos begins at its place and takes over its unique number, and Android's boot image is not kept. The installer can make userdata again from that, and then leaves for Fastboot, where Xiaomi's own package has to bring Android back; whether that package would write the partition table itself is not known.", "One pack holds a build for each size of memory: make-installer-pack.py --add-to stores the one for 8 GB as the difference to the one for 12 GB.", "A test image is made on the Mac alone: build-installer.py --linux-of takes Linux, the interface and the start page from an earlier installer.img and the installer's programs from the repository. Compared file by file with an image made the old way: only the changed programs differ.", "The installer called a wrong Wi-Fi password a network out of reach: request() threw away the supplicant's events that came before its answer, WRONG_KEY among them. They are kept for event() now. A damaged download of a newer installer is no longer gone on with, leaving the choice of another network counts as offline, and the last page no longer promises a start by itself after some seconds. In no image yet.", "make-installer-pack.py had downloaded the kernels of the IPSW one after the other until the build's was found, 368 MB for each pack. It keeps the name of the right one beside kernelcache.decompressed now, and a later pack downloads none.", "No Secure Enclave or effaceable storage: /defaults no-effaceable-storage = 1 lets apfs.kext keep the unlock record of an account in the container keybag. Without it 0.1.8 made the SecureToken and still refused to change the password.", "macOS refuses to change a password while the key store cannot make a SecureToken: opendirectoryd logs \"Failed creating new AKS verifier: 0xe00002c7\". The software one of the OnePlus port 1.0.0 is in patches/applekeystorestate; it has not run on the tablet yet.", "The installer lists every Wi-Fi network: an answer of wpa_supplicant ends at 4096 bytes and SCAN_RESULTS dropped the rest; now it is asked in pieces.", "Android starts from the start page on the tablet: its data had been cleared by the installer, so it ended in recovery first; after wiping there it is the system of before, and macOS kept its data (the owner).", "Updating from GitHub on the tablet works (the owner, 0.1.5).", "board.toml gains four more signed-text fixups for MenuBarAgent (display); the installer itself does not change.", "build-liuqin-ath11k.py no longer cuts the Wi-Fi channels of the country down to those of the country in the calibration; the image is not built with it yet.", "The installer turns the panel off and on once before its first page: after the start page with touch the panel stayed black at Linux's first start of it on the tablet, although frames went out at 120 Hz without an underrun, and showed the picture after an off and on, twice in two tries. With the installer doing it by itself the first page came up on the tablet. The cause is not known.", "The installer looks for updates by GitHub's interface (api.github.com) first and by the website second, because from the owner's network the website answers only now and then. It gives an address five seconds to answer, goes on with a broken download, and takes an HTTP proxy.", "Asked by macOS, or by the older installer that fetched it, the installer goes straight to the update; it offers only versions that are newer. A changed version of macOS itself still shows the first page, because it is a long download.", "The installer accepts a network only when Apple's page for that answers through it, and says when a network wants a sign-in on a web page. A download has a button that stops it: the installer begins again at its first page without the Wi-Fi, and goes on from what is written.", "On the tablet the radio reports the address 00:00:00:00:00:00 and does not come up; the installer gives it a random local one. The keyboard cover's trackpad reports finger positions like a touchscreen and is found first; the interface takes only a device with INPUT_PROP_DIRECT, and scripts/check-installer-vm.py puts such a trackpad in front. In its first second the battery answers EAGAIN, which Python's buffered files turn into a TypeError.", "installer.img 0.1.0 shows nothing on the tablet: the Linux kernel it borrows gives the screen to its log (CONFIG_DRM_CLIENT_DEFAULT_LOG), so there is no /dev/fb0 for the interface. scripts/build-installer.py now asks for drm_client_lib.active=fbdev. The virtual machine has a simple framebuffer in its place and its own command line, so it cannot show this.", "scripts/package.sh names 12gb as the value --ram takes.", "scripts/build-mac.sh pack makes the installer's pack on the Mac. Its commands were run one by one for pack 0.1.0, not yet through this step.", "The radio's firmware in installer.img comes from updates/ath11k of the Ubuntu port, which its kernel looks at first and which has this tablet's calibration; the files in ath11k/ beside it are others.", "installer.img (scripts/build-installer.py) is the Ubuntu port's Linux with installer/tablet/setup.py: the tablet divides its storage, takes Apple's system from Apple's server, checks every block, puts its boot image together and writes the boot partition last. The pack in it has no Apple system or kernel, only the difference of our payload to Apple's kernel (scripts/make-installer-pack.py). The same Linux is in the boot image behind the start page's third choice, and updates from the repository's release.", "One boot image holds macOS, Android's own kernel and an installer: firmware/StartStage runs before the firmware, asks which to start and enters it as the bootloader would have. Any fault or damaged part starts macOS.", "The exec hook is native_boot_screen_exec: build-fileset-release-reference.py stubs undefined kernel hooks by the prefixes native_, sheng_, boot_log_ and boot_progress_ only.", "docs/INSTALL.md says how to turn automatic login off for a login page.", "BootScreen.c notes the time of the Dock's first exec for the display driver; nothing else of this area changes.", "scripts/package.sh applies patches/darwinboot/ to the DarwinBoot submodule: the loader's green square at the kernel entry is gone. Not started on liuqin yet.", "MenuBarAgent draws the island on a panel without a hole only when CenterHUD.emulate is set, which it reads in Apple's internal builds alone; the signed-text fixup MenuBarAgent,1fba74 removes the branch on it. Confirmed by the owner in start 33.", "board.toml names a panel without a hole (artwork-device-subtype = 0); nothing else of this area changes.", "check-wifi-awdl-host.py also checks under which number receive buffers are refilled.", "StartMenuDxe holds the pictures and the logic of a start menu for macOS or Android; no firmware image contains it yet, because it cannot go back into Android's kernel.", "build-liuqin-ath11k.py compiles two files of Ath12kWifi's src with drivers/LiuqinWifi/control/nw-control.patch.", "build-liuqin-ath11k.py applies two patches to ath11k now, AWDL and the recovery, and compiles recovery/PongRecovery.c.", "A build that stops in the firmware step leaves uefi-sheng's patches applied in out/feeds/mu_basecore-*, and the next build stops at git apply --check. build-mac.sh boot restores that generated checkout first.", "MiPadTools, the menu bar's status program, is part of the boot image: build-wifi-userspace.py stages it for /Applications with its launch agent and device profile when LIUQIN_STATUS_APP names the built program, and the kernel writes it at each start.", "build-liuqin-ath11k.py applies ath11k-awdl.patch without fuzz to the sources it prepared; build-wifi-userspace.py stages the job org.unixnu.airdrop-codes.", "check_libraries.py takes function constants (--constant fc_generic=1), one function by name (--only), and builds the compiler as the tablet has it (--release), which is the one to take times with.", "The add-on's sbin and lib are shown over /usr/sbin and /usr/lib by the macOS start (native_owner_macos_addon_sbin); the names bluetooth-bin and bluetooth-lib are iPadOS's (sheng-bluetooth-runtime.patch).", "scripts/build-turnip-metal.py also builds the folders below userland/metal/driver, and the parts of LLVM that the compiler of 0.17.0 uses (ScalarOpts, TransformUtils, Analysis, ProfileData). scripts/check-metal-driver.py also runs the test of coded_variants.cpp. scripts/iosurface-26C5035r.json has one function more, which gives a surface's name in a task.", "scripts/check-metal-driver.py runs the test of a pipeline's variants under its new name, pipeline_variants.cpp, which also has two threads that make one.", "An image has TurnipMetal.bundle beside the m2v plug-in when LIUQIN_TURNIP_METAL names one: scripts/build-wifi-userspace.py hands it to the core's addon under GPUBundles/, where the kernel protects it and its hashes join the trust cache like the m2v one's. scripts/build-turnip-metal.py builds it apart from the image, from pinned Mesa and LLVM sources.", "The core copy on the build machine also takes patches/unixnu/0010, which sends the accelerator's connections to drivers/LiuqinGpu when that has the GPU.", "check-gpu-core.py needs the UniXNU core (--unixnu) because the model runs its ring and SMMU kit; it caps the test at 2 GiB of memory, since a failing test once took all of a 16 GiB machine.", "check-status.py also reads the line kern.unixnu_disp_diag makes with the expression status/profile.json5 names for the GPU load, so a change of either fails the check.", "The core copy on the build machine takes patches/unixnu/0009 through scripts/package.sh like the others.", "prepare-macos-install.py and build-userdata-macos.py now run the explicit defconfig step, matching the standard Format 2 flow and fresh-checkout workflows.", "The old userdata and iPadOS-only workflows/configs were removed; the repository keeps only the macOS 27.3 build path.", "The desktop add-on carries the on-screen keyboards (scripts/liuqin_osk.py: a launch agent and an input method in /Library/Input Methods) and the Wi-Fi add-on wpa_supplicant (scripts/build-wifi-userspace.py). The kernel writes add-on files at each start and trusts the hashes of their programs, so a changed program needs a new image and no new system volume.", ".github/workflows/porting-record.yml checks this record against the UniXNU commit and the patch 0003 that the build uses. UniXNU's shared workflow reads its main branch, whose Adreno740 depends on Sm8550Platform, which this tablet does not use.", "A build attaches the system image 141-22145-021.dmg itself and stops when that is already attached somewhere else on the Mac.", "scripts/build-wifi-userspace.py also stages a launchd job that disables com.apple.prngseedd: it needs the Secure Enclave, and launchd started it 95 times in 31 minutes. It takes effect from the second start on.", "scripts/build-status-app.sh applies every patch of status/; the second shows the tablet's draw while it is plugged in."]
+ completion = ["Images build on a Mac with scripts/build-mac.sh; installer.img 0.1.2 is built and goes to the release page; 0.1.0 shows nothing on the tablet."]
+ limits = ["macos-lab.yml has never run. The step pack of scripts/build-mac.sh has not been run as one step. installer.img has not been on the tablet."]
+ next_action = ["The whole way of README.md on the tablet: download, fastboot boot installer.img, install, start from the boot partition, update, restore Android."]
+diff --git a/scripts/build-mac.sh b/scripts/build-mac.sh
+index 571296ddfe87efed7aabd9b6d19cadd1b497e787..6fc1580f14e5a826e4ade634c0273e6b770d33e4 100755
+--- a/scripts/build-mac.sh
++++ b/scripts/build-mac.sh
+@@ -13,7 +13,7 @@
+ #                                              the first time it asks for this Mac's password
+ #
+ # LIUQIN_RAM_GB=8 in front of a step builds for the 8 GB tablet (default: 12 GB). pack then adds that build to the pack/VERSION there is, so
+-# that one installer.img has both and the tablet takes its own; boot and system take the 128 GB storage and the Tianma panel with it.
++# that one installer.img has both and the tablet takes its own; boot and system take the 128 GB storage and the CSOT panel with it.
+ # LIUQIN_RAM_GB=16 does the same for the 16 GB tablet, for pack only: boot and system would take it for one with 256 GB of storage.
+ # Everything goes into the folder that holds this checkout. Nothing here touches the tablet, and nothing outside that folder is
+ # written, except disk images in the system's temporary folder. What it makes holds Apple's files and your account: keep it to yourself.
+@@ -192,7 +192,10 @@ package() {   # data seed, device number, kernel arguments
+   if [ -d "$PROJ/turnip-metal/work/TurnipMetal.bundle" ]; then
+     export LIUQIN_TURNIP_METAL="$PROJ/turnip-metal/work/TurnipMetal.bundle"; args+=(--kernel-arg gpu-turnip=1)
+   fi
+-  for arg in "$@"; do args+=(--kernel-arg "$arg"); done
++  for arg in "$@"; do
++    case "$arg" in touch-fw=*) die "touch-fw is set once by the variant" ;; esac
++    args+=(--kernel-arg "$arg")
++  done
+   bash "$DEVICE/scripts/build-status-app.sh" "$PROJ/status-app" > "$PROJ/status-app.log" 2>&1 || { tail -20 "$PROJ/status-app.log" >&2; die "MiPadTools did not build"; }
+   export LIUQIN_STATUS_APP="$PROJ/status-app/build/MiPadTools.app"
+   # A build that stopped in the firmware leaves uefi-sheng's patches in this generated checkout, and the next one refuses them.
+diff --git a/scripts/check-liuqin.py b/scripts/check-liuqin.py
+index b1ba06e8d13e03ff97448437323de8178d19b775..92e2c68c54574fb65ebff96916eef2a9e0b5ef28 100644
+--- a/scripts/check-liuqin.py
++++ b/scripts/check-liuqin.py
+@@ -106,7 +106,7 @@ def main():
+         '12': dict(high_end=0xA80000000, high_main=0x8E8000000, userdata=241556238336,
+                    touch_fw='touch-fw=0', panel='CSOT'),
+         '8': dict(high_end=0x980000000, high_main=0x840000000, userdata=113596411904,
+-                  touch_fw='touch-fw=1', panel='Tianma'),
++                  touch_fw='touch-fw=0', panel='CSOT'),
+         '16': dict(high_end=0xB80000000, high_main=0x840000000, userdata=241556238336,
+                    touch_fw='touch-fw=0', panel='CSOT'),
+     }
+@@ -125,8 +125,10 @@ def main():
+     if capacity != layout['userdata']:
+         errors.append(f"{ram_gb} GB userdata capacity changed: {capacity}")
+     payload = BOARD['payload']
+-    if layout['touch_fw'] not in payload.get('kernel_args', []):
+-        errors.append(f"{layout['panel']} touch {layout['touch_fw']} kernel argument missing")
++    if [a for a in payload.get('kernel_args', []) if a.startswith('touch-fw=')] != [layout['touch_fw']]:
++        errors.append(f"expected exactly one {layout['panel']} touch {layout['touch_fw']} kernel argument")
++    if ram_gb == '8' and payload['runtime'].get('data_gib') != 72:
++        errors.append('local 8 GB build must retain the 72 GiB Data layout')
+     for name, digest in (
+         ('novatek_nt36532_m81_fw_tm.bin', '3d9737da5e0fc3ea64e340c495067d4d6dcbd5ca2a2351fe955ec88fab35da1e'),
+         ('novatek_nt36532_m81_fw_csot.bin', '2582cf81d6eeb69b57cb8b18b2afe683e9cd7e20ed0be390e14ed75302b0c584'),
+diff --git a/scripts/check-low-memory.py b/scripts/check-low-memory.py
+index 1e676e9f467d47f1cf60eb028a4aabc8993a965d..885ca8eb251c055c6c1ebc1ebe54fe2c464a87f2 100644
+--- a/scripts/check-low-memory.py
++++ b/scripts/check-low-memory.py
+@@ -2,8 +2,7 @@
+ """No driver may use a fixed address of memory that the kernel hands out.
+ 
+ macOS gets what the UEFI memory map calls free below 4 GiB, less board.toml's owned_memory_outside_reserved. A driver that writes to a
+-fixed place in there writes into somebody's page. This finds every page-aligned address of that memory in the drivers' sources; one that
+-is not a buffer is listed below with what it is.
++fixed place in there writes into somebody's page. A literal scan cannot prove firmware or DMA ownership.
+ """
+ from pathlib import Path
+ import re
+@@ -12,6 +11,7 @@ import sys
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT / 'scripts'))
+ import liuqin_variant  # noqa: E402
++from low_ddr import descriptors, ranges_for  # noqa: E402
+ RAM = liuqin_variant.ram()
+ MAP = liuqin_variant.memory_map_path(ROOT, RAM)
+ SOURCES = ('package', 'drivers', 'hal')
+@@ -25,43 +25,19 @@ NOT_BUFFERS = {
+ }
+ 
+ 
+-def handed_out():
+-    """Ranges below 4 GiB that the kernel takes, and the reserved ones."""
+-    free = [(int(m[1], 16), int(m[2], 16)) for m in
+-            re.finditer(r'\{"[^"]+"\s*,\s*(0x[0-9a-fA-F]+),\s*(0x[0-9a-fA-F]+),\s*AddMem,[^}]*\b(?:Conv|BsData)\b', MAP.read_text())]
+-    board = liuqin_variant.board_for(ROOT, RAM)
+-
+-    def find(node):
+-        if isinstance(node, dict):
+-            for key, value in node.items():
+-                if key == 'owned_memory_outside_reserved':
+-                    yield from value
+-                else:
+-                    yield from find(value)
+-    kept = [tuple(int(part, 16) for part in item.split(':')) for item in find(board)]
+-    points = sorted({edge for base, size in free + kept for edge in (base, base + size) if edge <= 1 << 32})
+-    result = []
+-    for low, high in zip(points, points[1:]):
+-        inside = lambda ranges: any(base <= low and high <= base + size for base, size in ranges)
+-        if inside(free) and not inside(kept):
+-            result.append((low, high))
+-    return result
+-
+-
+ def main():
+-    ranges, errors, used = handed_out(), [], set()
+-    if not ranges and RAM == '8':      # its memory map keeps all of the low bank
+-        print('no memory below 4 GiB is handed out')
+-        return
+-    if not ranges:
+-        sys.exit('no memory below 4 GiB is handed out: the memory map or board.toml was not understood')
++    try:
++        ranges = ranges_for(descriptors(MAP), liuqin_variant.board_for(ROOT, RAM), RAM)
++    except ValueError as error:
++        sys.exit(str(error))
++    errors, used = [], set()
+     for folder in SOURCES:
+         for path in sorted((ROOT / folder).rglob('*')):
+             name = path.relative_to(ROOT).as_posix()
+             if path.suffix not in ('.c', '.cpp', '.h', '.hpp', '.inc') or '/tests/' in name or name.endswith(('Tests.c', 'Tests.cpp')):
+                 continue
+             text = re.sub(r'//[^\n]*|/\*.*?\*/', lambda m: '\n' * m[0].count('\n'), path.read_text(errors='replace'), flags=re.S)
+-            for match in re.finditer(r'\b0x([0-9a-fA-F]{8})(?:u|U)?(?:l|L){0,2}\b', text):
++            for match in re.finditer(r'\b0[xX]0*([0-9a-fA-F]{8})(?:u|U)?(?:l|L){0,2}\b', text):
+                 value = int(match[1], 16)
+                 if value & 0xfff or not any(low <= value < high for low, high in ranges):
+                     continue
+@@ -75,7 +51,7 @@ def main():
+           f' ({sum(high - low for low, high in ranges) >> 20} MiB)')
+     if errors:
+         sys.exit('\n'.join(errors))
+-    print('no driver uses a fixed address in it')
++    print('no unlisted page-aligned address literal found in driver sources')
+ 
+ 
+ main()
+diff --git a/scripts/liuqin_variant.py b/scripts/liuqin_variant.py
+index 02711dde70677f27430d7f6595b388028a10903e..648fba339298bb8d26db71a3da323c311c8f82fe 100644
+--- a/scripts/liuqin_variant.py
++++ b/scripts/liuqin_variant.py
+@@ -2,7 +2,7 @@
+ """Select and materialise the optional liuqin hardware variant at build time.
+ 
+ The repository's default board.toml is the 12 GB + 256 GB CSOT tablet. The
+-8 GB + 128 GB Tianma tablet differs in its memory map, userdata geometry,
++8 GB + 128 GB CSOT tablet differs in its memory map, userdata geometry,
+ kernel touch-fw argument and payload ADT window; `LIUQIN_RAM_GB=8` selects it.
+ `LIUQIN_RAM_GB=16` selects a 16 GB tablet, which differs in its memory map only.
+ `--prepare DIR` writes a device-tree overlay (symlinks plus the variant board
+@@ -53,8 +53,8 @@ def board_for(repo=REPO, ram_gb=None):
+         wanted = f"touch-fw={int(variant['touch_fw'])}"
+         arguments = board.get('payload', {}).get('kernel_args', [])
+         replaced = [wanted if item.startswith('touch-fw=') else item for item in arguments]
+-        if replaced == arguments and wanted not in arguments:
+-            raise SystemExit('liuqin variant: board.toml has no touch-fw= argument to replace')
++        if replaced.count(wanted) != 1:
++            raise SystemExit('liuqin variant: board.toml needs exactly one touch-fw= argument')
+         board['payload']['kernel_args'] = replaced
+     return board
+ 
+diff --git a/scripts/low_ddr.py b/scripts/low_ddr.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3aebe3e2a55e836aff349f5179b07db60cbb1bf
+--- /dev/null
++++ b/scripts/low_ddr.py
+@@ -0,0 +1,73 @@
++"""Check the 8 GB trial's UEFI map before and after ADT exclusions."""
++import re
++
++# End-exclusive. Never let UEFI allocate the external display's two buffers.
++LOW = [
++    ('HLOS Modem', 0x8bc00000, 0x9ee00000),
++    ('HLOS Extra', 0xbb000000, 0xc0000000),
++    ('HLOS Middle', 0xc0000000, 0xe0000000),
++    ('HLOS Low', 0xe5700000, 0xe8800000),
++    ('HLOS High', 0xf1400000, 0xf4000000),
++]
++RESERVED = [(0x80000000, 0x8bc00000), (0x9ee00000, 0xbb000000),
++            (0xe0000000, 0xe0b00000), (0xe5500000, 0xe5700000),
++            (0xe8800000, 0xf1400000), (0xf4000000, 0xf8000000),
++            (0xf8000000, 0x100000000)]
++
++
++def descriptors(path):
++    text = re.sub(r'//[^\n]*|/\*.*?\*/', ' ', path.read_text(encoding='utf-8'), flags=re.S)
++    table = re.search(r'gMemoryDescriptor\s*\[\s*\]\s*=\s*\{(.*?)\}\s*;', text, re.S)
++    row = re.compile(r'\{\s*"([^"]+)"\s*,\s*(0x[\da-fA-F]+)\s*,\s*(0x[\da-fA-F]+)\s*,'
++                     r'\s*(\w+\s*,\s*\w+\s*,\s*\w+\s*,\s*\w+\s*,\s*\w+)\s*\}')
++    if not table or row.sub('', table[1]).replace(',', '').strip():
++        raise ValueError(f'{path}: missing or unsupported memory descriptors')
++    return [(m[1], int(m[2], 16), int(m[2], 16) + int(m[3], 16),
++             tuple(field.strip() for field in m[4].split(','))) for m in row.finditer(table[1])]
++
++
++def check_8gb(rows, board, kept):
++    payload = board['payload']
++    if (len(rows) != 52 or sorted(kept) != RESERVED or
++            payload['adt']['owned_memory_size'] != '0x100000000' or
++            board['firmware']['defines']['LIUQIN_RAM_GB'] != '8' or
++            'memory-outside=0' in payload['kernel_args']):
++        raise ValueError('wrong 8 GB profile, descriptor count or ADT reservations')
++    end = 0
++    for name, a, b, _ in sorted(rows, key=lambda r: r[1]):
++        if a < end or b <= a or (a | b) & 4095:
++            raise ValueError(f'overlap, empty or misaligned region: {name}')
++        end = b
++    pil = ('AddMem', 'MEM_RES', 'UNCACHEABLE', 'Reserv', 'UNCACHED_UNBUFFERED_XN')
++    free = ('AddMem', 'SYS_MEM', 'SYS_MEM_CAP', 'Conv', 'WRITE_BACK_XN')
++    guard = ('AddMem', 'SYS_MEM', 'SYS_MEM_CAP', 'Reserv', 'WRITE_BACK_XN')
++    expected = [(name, a, b, free) for name, a, b in LOW] + [
++        ('PIL Reserved', 0x85200000, 0x8bc00000, pil),
++        ('PIL Reserved 2', 0x9ee00000, 0xa1400000, pil),
++        ('DRAM High Low', 0x800000000, 0x837400000, free),
++        ('DRAM High Reserved', 0x837400000, 0x840000000, guard),
++        ('DRAM High Main', 0x840000000, 0x97ff00000, free),
++        ('DRAM Top Reserved', 0x97ff00000, 0x980000000, guard),
++    ]
++    if (not all(entry in rows for entry in expected) or
++            any(a < 0xf8000000 and b > 0xf4000000 for _, a, b, _ in rows)):
++        raise ValueError('unexpected low DDR, DP or high guard descriptors')
++
++
++def ranges_for(rows, board, ram):
++    kept = []
++    for item in board['payload']['adt']['owned_memory_outside_reserved']:
++        base, size = (int(part, 16) for part in item.split(':'))
++        kept.append((base, base + size))
++    if ram == '8':
++        check_8gb(rows, board, kept)
++    free = [(a, b) for _, a, b, attrs in rows if attrs[0] == 'AddMem' and attrs[3] in ('Conv', 'BsData')]
++    points = sorted({min(edge, 1 << 32) for pair in free + kept for edge in pair})
++    ranges = [(a, b) for a, b in zip(points, points[1:])
++              if any(lo <= a and b <= hi for lo, hi in free)
++              and not any(lo <= a and b <= hi for lo, hi in kept)]
++    if not ranges or (ram == '8' and (ranges != [(a, b) for _, a, b in LOW] or
++                                     sum(b - a for a, b in ranges) != 991 << 20 or
++                                     any((a | b) & 16383 for a, b in ranges))):
++        raise ValueError(f'unexpected low memory ranges: {ranges}')
++    return ranges
+diff --git a/scripts/package.sh b/scripts/package.sh
+index 28cb1c054fbb8e24afd8af678dec93674b26de4d..0e86e1737cce2da662af07c9503248699863d7ac 100644
+--- a/scripts/package.sh
++++ b/scripts/package.sh
+@@ -16,7 +16,7 @@ Options:
+   --page-size <16k|4k>    CPU page size (default: 16k = 16 KiB CPU + 4 KiB GPU hybrid).
+   --gpu-backend <m2v|native>
+                           Metal GPU backend (default/qualified for liuqin: m2v metal2vulkan/Turnip).
+-  --ram <12gb|8gb|16gb>   Hardware variant: default 12 GB + 256 GB CSOT; 8gb selects the 8 GB + 128 GB Tianma map, 16gb the 16 GB map (or LIUQIN_RAM_GB).
++  --ram <12gb|8gb|16gb>   Hardware variant: default 12 GB + 256 GB CSOT; 8gb selects the 8 GB + 128 GB CSOT map, 16gb the 16 GB map (or LIUQIN_RAM_GB).
+   --uefi <path>           Path to uefi-sheng checkout (forwarded to unixnu).
+   --init-data             Create a new installation Data seed if none exists (forwarded).
+   --dry-run               Print resolved paths, defconfig and command without building.
+diff --git a/scripts/verify_liuqin_fd.py b/scripts/verify_liuqin_fd.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e517ae981a842eb0b52b915fcf032f8a6e4d61bd
+--- /dev/null
++++ b/scripts/verify_liuqin_fd.py
+@@ -0,0 +1,72 @@
++"""Verify the 8 GB 991 MiB trial's uncompressed and LZMA-contained UEFI tables."""
++import hashlib
++import lzma
++import struct
++import uuid
++
++# The 52 x 72 byte table in the earlier CSOT build (480723fc...0f86e), with
++# only HLOS High's length reduced from 108 to 44 MiB. Includes all attributes.
++TABLE_SHA256 = '9f061cd3ffe56b0240487e02e896dcc8289c2b3646125c4da6d8017dd3e81673'
++ANCHOR = struct.pack('<32sQQ', b'HYP', 0x80000000, 0x600000)
++LZMA_SECTION = uuid.UUID('ee4e5898-3914-4259-9d6e-dc7bd79403cf').bytes_le
++FD_SIZE = 3 << 20
++
++
++def require(ok, message):
++    if not ok:
++        raise ValueError(message)
++
++
++def number(data):
++    return int.from_bytes(data, 'little')
++
++
++def files(volume):
++    require(volume[40:44] == b'_FVH' and number(volume[32:40]) == len(volume) and
++            number(volume[48:50]) == 72 and not sum(struct.unpack('<36H', volume[:72])) % 65536,
++            'invalid firmware volume')
++    pos = 72
++    seen = set()
++    while pos + 24 <= len(volume) and volume[pos:pos+24] != b'\xff' * 24:
++        size = number(volume[pos+20:pos+23])
++        require(24 <= size <= len(volume) - pos, 'invalid FFS length')
++        data = volume[pos:pos+size]
++        require((sum(data[:23]) - data[17]) % 256 == 0, 'FFS header checksum')
++        if data[19] & 64:
++            require((sum(data[24:]) + data[17]) % 256 == 0, 'FFS checksum')
++        else:
++            require(data[17] == 0xaa, 'FFS checksum marker')
++        if data[18] != 0xf0:
++            require(data[:16] not in seen, 'duplicate FFS GUID')
++            seen.add(data[:16])
++            yield data
++        pos = (pos + size + 7) & ~7
++    require(not volume[pos:].strip(b'\xff'), 'unexpected firmware trailer')
++
++
++def check_tables(modules, expected):
++    count = 0
++    for module in modules:
++        if ANCHOR not in module:
++            continue
++        start = module.index(ANCHOR)
++        table = module[start:start + 52 * 72]
++        require(module.count(ANCHOR) == 1 and hashlib.sha256(table).hexdigest() == TABLE_SHA256,
++                'firmware does not contain the expected 991 MiB map')
++        count += 1
++    require(count == expected, 'missing or extra UEFI maps')
++
++
++def verify_fd(fd):
++    require(len(fd) == FD_SIZE, 'unexpected firmware size')
++    outer = list(files(fd))
++    section, = [f for f in outer if f[18] == 11]
++    require(number(section[24:27]) == len(section) - 24 and section[27] == 2 and
++            section[28:44] == LZMA_SECTION and number(section[44:46]) == 24, 'unexpected LZMA section')
++    check_tables((f for f in outer if f[18] != 11), 1)
++    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=128 << 20)
++    inner = decoder.decompress(section[48:], max_length=16 << 20)
++    require(decoder.eof and not decoder.unused_data and inner[:4] == b'\x04\0\0\x19' and
++            number(inner[4:7]) == len(inner) - 4 and inner[7] == 23, 'invalid inner volume')
++    check_tables(files(inner[8:]), 45)
++    return hashlib.sha256(fd).hexdigest()
+diff --git a/variants/8gb.toml b/variants/8gb.toml
+index 03382d98710fa3abf0e1416d1e0e305c3791e9dc..0617794b79d5185b66ef10ea5b48777836bd6ef7 100644
+--- a/variants/8gb.toml
++++ b/variants/8gb.toml
+@@ -1,9 +1,9 @@
+-# Optional 8 GB + 128 GB Tianma variant for liuqin. The default board.toml is
++# Optional 8 GB + 128 GB CSOT variant for liuqin. The default board.toml is
+ # the 12 GB + 256 GB CSOT reference; scripts/liuqin_variant.py merges these
+ # values into a temporary device tree when LIUQIN_RAM_GB=8 (or --ram 8gb).
+ 
+ ["variant"]
+-"touch_fw" = 1
++"touch_fw" = 0
+ 
+ ["board"]
+ "description" = "Xiaomi Pad 6 Pro (liuqin, SM8475, 8GB/128GB)"
+@@ -15,7 +15,7 @@
+ "LIUQIN_RAM_GB" = "8"
+ 
+ ["payload"."runtime"]
+-"data_gib" = 80
++"data_gib" = 72
+ 
+ ["payload"."adt"]
+ "owned_memory_size" = "0x100000000"
+diff --git a/variants/8gb/MemoryMapLib.c b/variants/8gb/MemoryMapLib.c
+index 87db1df0564aeff225280c5795b7d55ae3a4070b..72eab5c8cfc51999ca9a0a5ead9a0ea9f1bf2f9e 100644
+--- a/variants/8gb/MemoryMapLib.c
++++ b/variants/8gb/MemoryMapLib.c
+@@ -1,10 +1,11 @@
+ /** @file
+   Memory map of the Xiaomi Pad 6 Pro (liuqin, Qualcomm SM8475, 8GB variant).
+ 
+-  Low DDR reservations cross-checked against stock HyperOS uefiplat.cfg
+-  (OS3.0.7.0.VMYCNXM, MaxMemoryRegions 74). With LIUQIN_VENDOR_HW=0 (no vendor
+-  RamManagerDxe), high DRAM banks are declared directly so DarwinBoot can
+-  allocate its contiguous XNU kernel window.
++  Based on HyperOS uefiplat.cfg (OS3.0.7.0.VMYCNXM, MaxMemoryRegions 74).
++  Experimental 8 GB CSOT map: five HLOS ranges, 991 MiB before page tests.
++  Leave 0xF4000000..0xF8000000 out of UEFI allocations for external display.
++  With LIUQIN_VENDOR_HW=0 (no vendor RamManagerDxe), high DRAM banks are
++  declared directly so DarwinBoot can allocate its contiguous XNU kernel window.
+ 
+   SPDX-License-Identifier: BSD-2-Clause-Patent
+ **/
+@@ -22,7 +23,9 @@ gMemoryDescriptor[] = {
+   {"AOP",                 0x80800000,  0x000A0000,  AddMem,    MEM_RES,      UNCACHEABLE,       Reserv,     UNCACHED_UNBUFFERED_XN},
+   {"SMEM",                0x80900000,  0x00200000,  AddMem,    MEM_RES,      UNCACHEABLE,       Reserv,     UNCACHED_UNBUFFERED_XN},
+   {"CUCP FW",             0x80B00000,  0x00100000,  AddMem,    MEM_RES,      UNCACHEABLE,       Reserv,     UNCACHED_UNBUFFERED_XN},
+-  {"PIL Reserved",        0x85200000,  0x1C200000,  AddMem,    MEM_RES,      UNCACHEABLE,       Reserv,     UNCACHED_UNBUFFERED_XN},
++  {"PIL Reserved",        0x85200000,  0x06A00000,  AddMem,    MEM_RES,      UNCACHEABLE,       Reserv,     UNCACHED_UNBUFFERED_XN},
++  {"HLOS Modem",          0x8BC00000,  0x13200000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
++  {"PIL Reserved 2",      0x9EE00000,  0x02600000,  AddMem,    MEM_RES,      UNCACHEABLE,       Reserv,     UNCACHED_UNBUFFERED_XN},
+   {"Display Demura",      0xA1400000,  0x02B00000,  AddMem,    MEM_RES,      SYS_MEM_CAP,       Reserv,     WRITE_THROUGH_XN},
+   {"DBI Dump",            0xA6000000,  0x00F00000,  NoHob,     MMAP_IO,      INITIALIZED,       Conv,       UNCACHED_UNBUFFERED_XN},
+   {"FD Reserved",         0xA7000000,  0x00100000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       BsData,     WRITE_BACK},
+@@ -38,26 +41,23 @@ gMemoryDescriptor[] = {
+   {"UEFI RESV",           0xA7ED9000,  0x00127000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       BsData,     WRITE_BACK_XN},
+   {"Kernel",              0xA8000000,  0x10000000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+   {"Display Reserved",    0xB8000000,  0x02B00000,  AddMem,    MEM_RES,      SYS_MEM_CAP,       Reserv,     WRITE_THROUGH_XN},
+-  {"OEM VM",              0xBB000000,  0x05000000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+-  {"MTE Reserved",        0xC0000000,  0x20000000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
++  {"HLOS Extra",          0xBB000000,  0x05000000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
++  {"HLOS Middle",         0xC0000000,  0x20000000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+   {"VM PIL",              0xE0000000,  0x05700000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
++  {"HLOS Low",            0xE5700000,  0x03100000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+   {"TZ STATS",            0xE8800000,  0x01000000,  AddMem,    MEM_RES,      UNCACHEABLE,       Reserv,     UNCACHED_UNBUFFERED_XN},
+   {"QTEE",                0xE9B00000,  0x00500000,  AddMem,    MEM_RES,      UNCACHEABLE,       Reserv,     UNCACHED_UNBUFFERED_XN},
+   {"TZApps Reserved",     0xEA000000,  0x07400000,  AddMem,    MEM_RES,      UNCACHEABLE,       Reserv,     UNCACHED_UNBUFFERED_XN},
++  {"HLOS High",           0xF1400000,  0x02C00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+   {"Audio DMA",           0xF8000000,  0x00100000,  AddMem,    MEM_RES,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+   {"DXE Heap",            0xF8100000,  0x07B00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+ 
+   // High DRAM (8 GB): 0x800000000..0x980000000. HyperOS 3 (OS3.0.7.0.VMYCNXM) omits
+-  // 0x837500000..0x837B00000 from its memory node. Keep the enclosing 8 MiB reserved.
+-  // DarwinFlush also aborted at 0x839700000 on an 8 GB + 128 GB CSOT tablet. It booted
+-  // with both remaining runs before High Main reserved (51 + 30 MiB). Only High Middle
+-  // has a confirmed fault. See the community test in reports/ram-starts.md.
++  // 0x837500000..0x837B00000 from its memory node. Keep the enclosing 8 MiB, the other
++  // gaps and both intervening runs (51 + 30 MiB) reserved together up to High Main.
++  // DarwinFlush aborted at 0x839700000 in the first run on the CSOT tablet.
+   {"DRAM High Low",       0x800000000, 0x37400000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+-  {"HYP Reserved OS3",    0x837400000, 0x00800000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+-  {"DRAM High Middle",    0x837C00000, 0x03300000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+-  {"DRAM Gap A",          0x83AF00000, 0x00600000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+-  {"DRAM High Low2",      0x83B500000, 0x01E00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+-  {"DRAM Gap B",          0x83D300000, 0x02D00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
++  {"DRAM High Reserved",  0x837400000, 0x08C00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+   {"DRAM High Main",      0x840000000, 0x13FF00000, AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+   {"DRAM Top Reserved",   0x97FF00000, 0x00100000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+ 

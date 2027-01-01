@@ -1,0 +1,14 @@
+{
+  "base": {
+    "source_commit": "9780746aa0b88f324f20cb281204a0500f458a3d",
+    "source_tree": "5b8ea83c1738c7d231fd72ec39677406b361cbb2",
+    "patch_sha256": "d98763fa09dd8335440bec2efc1c34ae3a87a83c2e4e7d766e46786140b87557",
+    "features": []
+  },
+  "daily": {
+    "source_commit": "f989508c595d70c1853cfa6f5734cc94e25e7e97",
+    "source_tree": "c10972c6a534682268276f78baabe843557bd834",
+    "patch_sha256": "da4d9e90e2d000c0f76635037db7451c7998130b2e15bf89d02a5a4789fbfae1",
+    "features": ["D01", "D02", "D03", "D05", "D06", "D09", "L01", "L02", "L03", "L04", "L05"]
+  }
+}
