@@ -12,12 +12,12 @@ import tempfile
 import sys
 import zipfile
 
-DEVICE = '2fb677b86f3b596c5c1e29800a3d9e881b9ea33f'
+DEVICE = '21513f916333f6a1feddbf3757500447907b264b'
 CORE = '733ec93c4b6e41e9b08eef71c7062a9f4758418f'
 UEFI = 'f8cd5789f33614fabee0901fbb512b050efbaa58'
 SOURCE = 'https://github.com/fangjiejiee/xiaomi-pad-6pro-2-macos.git'
-VERSION = '0.2.6'
-PATCH = '3d370e9efe67f346c2d0a566af9a65a3ebaa94a0629d34b388834f2e03682cba'
+VERSION = '0.4.10'
+PATCH = '786feb1b751c9ef640512668e4231aaffb9148d6c623088cbb6b55c23f38de99'
 JOBS = '3'
 RESERVE = 8  # GiB, in addition to the estimated next allocation
 

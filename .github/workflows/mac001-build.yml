@@ -1,5 +1,5 @@
 name: liuqin interaction components
-run-name: liuqin 8 GB / 0.2.6 / interaction
+run-name: liuqin 8 GB / 0.4.10 / interaction
 on:
   workflow_dispatch:
     inputs:
